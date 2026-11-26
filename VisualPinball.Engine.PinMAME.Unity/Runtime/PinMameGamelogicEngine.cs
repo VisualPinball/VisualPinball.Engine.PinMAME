@@ -45,7 +45,7 @@ namespace VisualPinball.Engine.PinMAME
 	[RequireComponent(typeof(AudioSource))]
 	[PackAs("PinMameGamelogicEngine")]
 	[AddComponentMenu("Pinball/Gamelogic Engine/PinMAME")]
-	public class PinMameGamelogicEngine : MonoBehaviour, IGamelogicEngine, IDisplayFrameFormatPreference, IDisplayResourceMetadata, IGamelogicAudioResourceProvider, IGameIdentityProvider, IRomNameProvider, IGamelogicInputThreading, IGamelogicTimeFence, IGamelogicCoilOutputFeed, IGamelogicSharedStateWriter, IGamelogicSharedStateApplier, IGamelogicPerformanceStats, IGamelogicNativeOutputs, ISegmentDisplayMetadata, IPackable, IDiagnosticsSource, IGamelogicStartupStatus
+	public class PinMameGamelogicEngine : MonoBehaviour, IGamelogicEngine, IDisplayFrameFormatPreference, IDisplayResourceMetadata, IGamelogicAudioResourceProvider, IGameIdentityProvider, IRomNameProvider, IGamelogicInputThreading, IGamelogicTimeFence, IGamelogicCoilOutputFeed, IGamelogicSharedStateWriter, IGamelogicSharedStateApplier, IGamelogicPerformanceStats, IGamelogicNativeOutputs, IGamelogicRealtimeOutputs, ISegmentDisplayMetadata, IPackable, IDiagnosticsSource, IGamelogicStartupStatus
 	{
 		public string Name { get; } = "PinMAME Gamelogic Engine";
 		public GamelogicInputDispatchMode SwitchDispatchMode => GamelogicInputDispatchMode.SimulationThread;
@@ -472,8 +472,9 @@ namespace VisualPinball.Engine.PinMAME
 		[NonSerialized] private BallManager _ballManager;
 		[NonSerialized] private PlayfieldComponent _playfieldComponent;
 
-		[NonSerialized] private readonly List<PinMameLampInfo> _changedLamps = new();
-		[NonSerialized] private readonly List<PinMameLampInfo> _changedGIs = new();
+		// this frame's lamp and GI changes, coalesced from what the reader (the real-time poll or Update) read
+		[NonSerialized] private readonly List<PinMameOutputChange> _changedLamps = new(PinMameRealtimeOutputs.TableSize);
+		[NonSerialized] private readonly List<PinMameOutputChange> _changedGIs = new(PinMameRealtimeOutputs.MaxGIs);
 
 		private Dictionary<string, GamelogicEngineSwitch> _switches = new();
 		private volatile GamelogicEngineSwitch[] _requestedSwitches = Array.Empty<GamelogicEngineSwitch>();
@@ -492,6 +493,10 @@ namespace VisualPinball.Engine.PinMAME
 		private volatile bool _runtimeCachesBuilt;
 
 		private volatile bool _isRunning;
+		// The switches the engine sent while the game ran, by PinMAME number plus the feed's offset: a write count, and the
+		// value (1 closed, 0 open) when the count is not zero. Cleared before a game runs, so the start-up replay can tell.
+		private readonly int[] _liveSwitchWrites = new int[PinMameRealtimeOutputs.TableSize];
+		private readonly int[] _liveSwitchValues = new int[PinMameRealtimeOutputs.TableSize];
 		private int _numMechs;
 		private Dictionary<int, byte[]> _frameBuffer = new();
 		private volatile DisplayFrameFormat _requestedDmdFrameFormat = DisplayFrameFormat.Dmd8;
@@ -758,8 +763,8 @@ namespace VisualPinball.Engine.PinMAME
 				return;
 			}
 
-			// lamps
-			_pinMame.GetChangedLamps(_changedLamps);
+			// lamps and gi, read here unless the real-time poll owns the reads
+			RealtimeOutputs.ReadOnMainThread(_changedLamps, _changedGIs);
 			foreach (var changedLamp in _changedLamps) {
 				lock (_outputStateLock) {
 					_sharedLampStates[changedLamp.Id] = changedLamp.Value;
@@ -774,9 +779,7 @@ namespace VisualPinball.Engine.PinMAME
 				}
 			}
 
-			// gi (pinmame-dotnet's list overload appends without clearing, unlike the lamp one, which would replay every change so far)
-			_changedGIs.Clear();
-			_pinMame.GetChangedGIs(_changedGIs);
+			// gi
 			foreach (var changedGi in _changedGIs) {
 				lock (_outputStateLock) {
 					_sharedGiStates[changedGi.Id] = changedGi.Value;
@@ -1253,6 +1256,7 @@ namespace VisualPinball.Engine.PinMAME
 				try {
 					_awaitingGameStart = true;
 					Interlocked.Increment(ref _romRun);
+					RealtimeOutputs.BeginRun();
 					_pinMame.StartGame(RunningRom);
 					Logger.Debug($"[PinMAME] StartGame returned. RunState={PinMame.PinMame.RunState}");
 				}
@@ -1271,6 +1275,7 @@ namespace VisualPinball.Engine.PinMAME
 						Interlocked.Increment(ref _romRun);
 						_romStarting = true;
 						StartAltSound();
+						RealtimeOutputs.BeginRun();
 						_pinMame.StartGame(RunningRom);
 						Logger.Debug($"[PinMAME] StartGame retry returned. RunState={PinMame.PinMame.RunState}");
 					}
@@ -1379,6 +1384,9 @@ namespace VisualPinball.Engine.PinMAME
 			Interlocked.Exchange(ref _hardwareGen, hardwareGen); // a full fence, see StartAltSound
 			Volatile.Read(ref _altSound)?.SetHardwareGen(hardwareGen);
 			Logger.Info("[PinMAME] Game {Rom} started (hardware {HardwareGen}, libpinmame {Version}).", RunningRom, ((PinMameHardwareGen)(ulong)hardwareGen).ToString(), _nativeVersion ?? "unknown");
+			// before the game counts as running: the feed drops what the last game left and holds receivers back until it's prepared
+			RealtimeOutputs.BeginSession(PinMameSwitchMatrix.NumberingOf((ulong)hardwareGen));
+			System.Array.Clear(_liveSwitchWrites, 0, _liveSwitchWrites.Length);
 			_isRunning = true;
 
 			_solenoidDelayStartTimestampUsec = TimestampUsec;
@@ -1386,12 +1394,22 @@ namespace VisualPinball.Engine.PinMAME
 
 			try {
 				SendInitialSwitches();
+			}
+
+			catch(Exception e) {
+				Logger.Error(e, "[PinMAME] Could not send the initial switches to ROM {Rom}.", RunningRom);
+			}
+
+			try {
 				SendMechs();
 			}
 
 			catch(Exception e) {
-				Logger.Error(e, "[PinMAME] Could not send the initial switches and mechs to ROM {Rom}.", RunningRom);
+				Logger.Error(e, "[PinMAME] Could not send the mechs to ROM {Rom}.", RunningRom);
 			}
+
+			// whether or not the mechs could be sent
+			PrepareRealtimeOutputs(hardwareGen);
 
 			EnqueueMainThreadDispatch(() => {
 				OnStarted?.Invoke(this, EventArgs.Empty);
@@ -1439,6 +1457,8 @@ namespace VisualPinball.Engine.PinMAME
 				EnqueueMainThreadDispatch(() => _player?.RefreshGamelogicDiagnostics());
 			}
 			_isRunning = false;
+			// the feed turns everything off and drops what the game still queued; mapped lamps keep what they show, as before
+			RealtimeOutputs.EndSession();
 			while (_simulationCoilDispatchQueue.TryDequeue(out _)) {
 				if (Interlocked.Decrement(ref _simulationCoilDispatchQueueSize) < 0) {
 					Interlocked.Exchange(ref _simulationCoilDispatchQueueSize, 0);
@@ -2086,6 +2106,8 @@ namespace VisualPinball.Engine.PinMAME
 		private void HandleSolenoidUpdated(int id, int value)
 		{
 			MarkPinMameCallbackActivity();
+			// raw, before the mapping and the start-up delay
+			RealtimeOutputs.Solenoid(id, value);
 			if (_nativeOutputs != null) {
 				_nativeSolenoids.Enqueue((id, value));
 			}
@@ -2182,22 +2204,60 @@ namespace VisualPinball.Engine.PinMAME
 		{
 			var switches = _player.SwitchStatuses;
 				Logger.Info("[PinMAME] Sending initial switch statuses...");
+			var applied = new Dictionary<int, (string Id, IApiSwitchStatus Status)>();
 			foreach (var id in switches.Keys) {
-				var isClosed = switches[id].IsSwitchClosed;
-				// skip open switches
-				if (!isClosed) {
-					continue;
-				}
 				if (_switches.TryGetValue(id, out var @switch)
 				    && _switchIdToPinMameIdMappings.TryGetValue(@switch.Id, out var pinMameId)
 				    && !_mechSwitches.Contains(pinMameId)) {
-					if (Logger.IsDebugEnabled) {
-						Logger.Debug("[PinMAME] => initial sw {SwitchId} ({MappingId}): closed | {Description}", id, @switch.Id, @switch.Description);
+					// with several switches on one number, a closed one is sent
+					if (applied.TryGetValue(pinMameId, out var other) && other.Status.IsSwitchClosed) {
+						continue;
 					}
-
-					_pinMame.SetSwitch(pinMameId, true);
+					applied[pinMameId] = (id, switches[id]);
 				}
 			}
+			// The feed keeps every applied switch, since it can't read them back on every system. The open ones are reported
+			// too: one released while the game was stopped wasn't applied, and the feed would still have it closed.
+			foreach (var entry in applied) {
+				SendInitialSwitch(entry.Key, entry.Value.Id, entry.Value.Status);
+			}
+		}
+
+		/// <summary>
+		/// The game already runs here, so the engine can send a switch while it's replayed, and the replay would overwrite
+		/// it. Not every change updates the switch's status first (scheduled ones don't), so the engine's own writes win:
+		/// once it wrote a switch in this game, that value is sent, and sent again until no write came in between. Each try
+		/// takes microseconds and needs a new write to fail, so the limit is only there against a switch that never rests.
+		/// </summary>
+		private void SendInitialSwitch(int pinMameId, string id, IApiSwitchStatus status)
+		{
+			var slot = pinMameId + PinMameRealtimeOutputs.SwitchOffset;
+			var tracked = (uint)slot < (uint)_liveSwitchWrites.Length;
+			var writes = tracked ? Volatile.Read(ref _liveSwitchWrites[slot]) : 0;
+			var isClosed = writes != 0 ? Volatile.Read(ref _liveSwitchValues[slot]) != 0 : status.IsSwitchClosed;
+			// PinMAME starts with every switch open
+			var setNative = isClosed;
+			for (var attempt = 0; attempt < 1000; attempt++) {
+				if (setNative) {
+					if (Logger.IsDebugEnabled) {
+						Logger.Debug("[PinMAME] => initial sw {SwitchId} ({PinMameId}): {IsClosed}", id, pinMameId, isClosed);
+					}
+					_pinMame.SetSwitch(pinMameId, isClosed);
+				}
+				RealtimeOutputs.Switch(pinMameId, isClosed);
+				if (!tracked) {
+					return;
+				}
+				var now = Volatile.Read(ref _liveSwitchWrites[slot]);
+				if (now == writes) {
+					return;
+				}
+				// a write came in while this one was sent, and may have gone first
+				writes = now;
+				isClosed = Volatile.Read(ref _liveSwitchValues[slot]) != 0;
+				setNative = true;
+			}
+			Logger.Warn("[PinMAME] Switch {SwitchId} ({PinMameId}) kept changing while it was sent at start-up; it may be off until it changes again.", id, pinMameId);
 		}
 
 		public void Switch(string id, bool isClosed)
@@ -2212,7 +2272,14 @@ namespace VisualPinball.Engine.PinMAME
 						Logger.Trace("[PinMAME] => sw {SwitchId}: {IsClosed} | {Description}", id, isClosed, sw.Description);
 					}
 					if (_switchIdToPinMameIdMappings.TryGetValue(sw.Id, out pinMameId)) {
+						var slot = pinMameId + PinMameRealtimeOutputs.SwitchOffset;
+						if ((uint)slot < (uint)_liveSwitchWrites.Length) {
+							// the value before the count, so the replay that sees the count sees the value
+							Volatile.Write(ref _liveSwitchValues[slot], isClosed ? 1 : 0);
+							Interlocked.Increment(ref _liveSwitchWrites[slot]);
+						}
 						_pinMame.SetSwitch(pinMameId, isClosed);
+						RealtimeOutputs.Switch(pinMameId, isClosed);
 					}
 				}
 			} else if (id == "s_spawn_ball") {
@@ -2304,6 +2371,156 @@ namespace VisualPinball.Engine.PinMAME
 
 		#endregion
 
+		#region Real-time outputs
+
+		/// <summary>
+		/// The real-time feed and the lamp and GI reads. Created on first use, since the emulation, simulation and main
+		/// threads all reach it.
+		/// </summary>
+		private PinMameRealtimeOutputs RealtimeOutputs
+		{
+			get {
+				var outputs = Volatile.Read(ref _realtimeOutputs);
+				if (outputs != null) {
+					return outputs;
+				}
+				Interlocked.CompareExchange(ref _realtimeOutputs, new PinMameRealtimeOutputs(new OutputReader(this)), null);
+				return Volatile.Read(ref _realtimeOutputs);
+			}
+		}
+		[NonSerialized] private PinMameRealtimeOutputs _realtimeOutputs;
+
+		public string RealtimeNumbering => RealtimeOutputNumbering.PinMame;
+
+		/// <summary>
+		/// While a listener is set, the poll reads the lamps and GI strings (on the simulation thread), and
+		/// <see cref="Update"/> dispatches what it read.
+		/// </summary>
+		public void SetRealtimeOutputListener(IRealtimeOutputListener listener)
+			=> RealtimeOutputs.SetSink(listener == null ? null : new RealtimeSink(listener));
+
+		public void PollRealtimeOutputs() => RealtimeOutputs.Poll(_isRunning);
+
+		/// <summary>
+		/// Tells the feed what this game has once the ROM runs, which lets receivers have their snapshot: the switches it
+		/// reads on every poll (the mapped ones and the mech switches PinMAME drives itself; the rest of the matrix is read
+		/// a column per poll), and the lamps the snapshot includes before they report. The feed reads only switches inside
+		/// the game's matrix, since libpinmame doesn't check the numbers it's given.
+		/// </summary>
+		private void PrepareRealtimeOutputs(long hardwareGen)
+		{
+			try {
+				var switches = new HashSet<int>(_switchIdToPinMameIdMappings.Values);
+				switches.UnionWith(_mechSwitches);
+				var outside = RealtimeOutputs.Prepare(switches, _pinMameIdToLampIdMapping.Keys);
+				if (RealtimeOutputs.Numbering == PinMameSwitchNumbering.Unknown) {
+					Logger.Info("[PinMAME] The switch numbering of hardware {HardwareGen} is unknown, so the real-time feed reports the switches VPE applies but reads none from PinMAME.", ((PinMameHardwareGen)(ulong)hardwareGen).ToString());
+
+				} else if (outside > 0) {
+					Logger.Warn("[PinMAME] {Count} mapped switch number(s) are outside the switch matrix of ROM {Rom}; the real-time feed doesn't read them.", outside, RunningRom);
+				}
+
+			} catch (Exception e) {
+				Logger.Error(e, "[PinMAME] Could not prepare the real-time outputs of ROM {Rom}, so their receivers get no snapshot.", RunningRom);
+			}
+		}
+
+		/// <summary>
+		/// User mechs go to the feed as VPinMAME reports them (position as number n, speed as -n). With PinMAME's own
+		/// mechanics on, the reported numbers aren't the user mechs, so nothing is sent; their switches still are.
+		/// </summary>
+		private void RecordRealtimeMech(int mechNo, PinMameMechInfo mechInfo)
+		{
+			if (DisableMechs) {
+				RealtimeOutputs.Mech(mechNo, mechInfo.Pos, mechInfo.Speed);
+			}
+		}
+
+		/// <summary>Reads lamps, GI strings and switches from libpinmame into preallocated buffers.</summary>
+		private sealed class OutputReader : IPinMameOutputReader
+		{
+			private readonly PinMameGamelogicEngine _engine;
+			private readonly List<PinMameLampInfo> _lamps = new(PinMameRealtimeOutputs.TableSize);
+			private readonly List<PinMameLampInfo> _gis = new(16);
+
+			public OutputReader(PinMameGamelogicEngine engine) => _engine = engine;
+
+			public int ReadChangedLamps(int[] numbers, int[] values)
+			{
+				var pinMame = _engine._pinMame;
+				if (pinMame == null) {
+					return 0;
+				}
+				pinMame.GetChangedLamps(_lamps);
+				return Copy(_lamps, numbers, values);
+			}
+
+			public int ReadChangedGIs(int[] numbers, int[] values)
+			{
+				var pinMame = _engine._pinMame;
+				if (pinMame == null) {
+					return 0;
+				}
+				// pinmame-dotnet's list overload appends without clearing, unlike the lamp one, which would replay every change so far
+				_gis.Clear();
+				pinMame.GetChangedGIs(_gis);
+				return Copy(_gis, numbers, values);
+			}
+
+			public bool ReadSwitch(int number)
+			{
+				var pinMame = _engine._pinMame;
+				return pinMame != null && pinMame.GetSwitch(number);
+			}
+
+			private static int Copy(List<PinMameLampInfo> changes, int[] numbers, int[] values)
+			{
+				var count = System.Math.Min(changes.Count, numbers.Length);
+				for (var i = 0; i < count; i++) {
+					numbers[i] = changes[i].Id;
+					values[i] = changes[i].Value;
+				}
+				return count;
+			}
+		}
+
+		/// <summary>Hands the feed to VPE's real-time listener.</summary>
+		private sealed class RealtimeSink : IPinMameOutputSink
+		{
+			private readonly IRealtimeOutputListener _listener;
+
+			public RealtimeSink(IRealtimeOutputListener listener) => _listener = listener;
+
+			public bool BeginSnapshot() => _listener.BeginSnapshot();
+			public void SnapshotValue(PinMameOutputKind kind, int number, int value) => _listener.SnapshotValue(Kind(kind), number, value);
+			public void EndSnapshot() => _listener.EndSnapshot();
+			public void AbortSnapshot() => _listener.AbortSnapshot();
+
+			public void OutputChanged(PinMameOutputKind kind, int number, int value)
+			{
+				if (kind == PinMameOutputKind.Overflow) {
+					var queue = number == PinMameRealtimeOutputs.OverflowLamps ? RealtimeOutputOverflow.Lamps : RealtimeOutputOverflow.Outputs;
+					_listener.OutputChanged(RealtimeOutputKind.Overflow, queue, value);
+					return;
+				}
+				_listener.OutputChanged(Kind(kind), number, value);
+			}
+
+			private static RealtimeOutputKind Kind(PinMameOutputKind kind)
+			{
+				switch (kind) {
+					case PinMameOutputKind.Solenoid: return RealtimeOutputKind.Solenoid;
+					case PinMameOutputKind.Switch: return RealtimeOutputKind.Switch;
+					case PinMameOutputKind.Lamp: return RealtimeOutputKind.Lamp;
+					case PinMameOutputKind.GeneralIllumination: return RealtimeOutputKind.GeneralIllumination;
+					case PinMameOutputKind.Overflow: return RealtimeOutputKind.Overflow;
+					default: return RealtimeOutputKind.Mech;
+				}
+			}
+		}
+
+		#endregion
+
 		#region Mechs
 
 		public void RegisterMech(PinMameMechComponent mechComponent)
@@ -2319,6 +2536,7 @@ namespace VisualPinball.Engine.PinMAME
 			NameCallbackThread();
 			try {
 				Logger.Info("[PinMAME] <= mech available: mechNo={MechNo}, mechInfo={MechInfo}", mechNo, mechInfo.ToString());
+				RecordRealtimeMech(mechNo, mechInfo);
 			} catch (Exception e) {
 				LogCallbackFailure(MechCallbackThrottle, "mech available", e);
 			}
@@ -2339,6 +2557,7 @@ namespace VisualPinball.Engine.PinMAME
 			if (_nativeOutputs != null) {
 				_nativeMechs.Enqueue((mechNo, mechInfo.Pos));
 			}
+			RecordRealtimeMech(mechNo, mechInfo);
 			if (_registeredMechs.ContainsKey(mechNo)) {
 				EnqueueMainThreadDispatch(() => _registeredMechs[mechNo].UpdateMech(mechInfo));
 
@@ -2359,6 +2578,7 @@ namespace VisualPinball.Engine.PinMAME
 				}
 				var mechConfig = mech.Config(_player.SwitchMapping, _player.CoilMapping, _switchIdToPinMameIdMappings, _coilIdToPinMameIdMapping);
 				_pinMame.SetMech(id, mechConfig);
+				RealtimeOutputs.MarkUserMechRegistered(id);
 				foreach (var c in mechConfig.SwitchList) {
 					_mechSwitches.Add(c.SwNo);
 				}
