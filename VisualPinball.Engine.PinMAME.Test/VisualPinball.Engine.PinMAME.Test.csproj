@@ -19,6 +19,7 @@
     <Compile Include="..\VisualPinball.Engine.PinMAME.Unity\Runtime\PinMameCompatibleRom.cs" Link="PinMameCompatibleRom.cs" />
     <Compile Include="..\VisualPinball.Engine.PinMAME.Unity\Runtime\PinMameLegacyAliasResolver.cs" Link="PinMameLegacyAliasResolver.cs" />
     <Compile Include="..\VisualPinball.Engine.PinMAME.Unity\Runtime\PinMameOutputModel.cs" Link="PinMameOutputModel.cs" />
+    <Compile Include="..\VisualPinball.Engine.PinMAME.Unity\Runtime\PinMameRealtimeOutputs.cs" Link="PinMameRealtimeOutputs.cs" />
     <Compile Include="../VisualPinball.Engine.PinMAME.Unity/Runtime/PinMameTimeFence.cs" Link="PinMameTimeFence.cs" />
   </ItemGroup>
 </Project>
