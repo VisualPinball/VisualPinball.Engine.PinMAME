@@ -112,6 +112,17 @@ namespace VisualPinball.Engine.PinMAME.Editor
 				if (runState != 0 || sw.ElapsedMilliseconds > 50) {
 					Logger.Info($"[PinMAME] Stop call returned after {sw.ElapsedMilliseconds}ms, RunState={PinMame.PinMame.RunState}");
 				}
+				// no callback runs anymore: what one recorded during the stop goes off as well
+				if (EditorApplication.isPlaying) {
+					try {
+						var engines = UnityEngine.Object.FindObjectsByType<VisualPinball.Engine.PinMAME.PinMameGamelogicEngine>(FindObjectsInactive.Include, FindObjectsSortMode.None);
+						for (var i = 0; i < engines.Length; i++) {
+							engines[i].EndRealtimeSessionAfterStop();
+						}
+					} catch (Exception e) {
+						Logger.Warn(e, "[PinMAME] Could not end the real-time feed's session after the native shutdown.");
+					}
+				}
 			} catch (Exception e) {
 				Logger.Warn(e, "[PinMAME] Native shutdown failed ({Reason}).", reason);
 			} finally {

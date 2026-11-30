@@ -1001,6 +1001,19 @@ namespace VisualPinball.Engine.PinMAME
 				// teardown: the callbacks are unsubscribed again before the next start
 				Logger.Debug(e, "[PinMAME] Unsubscribing callbacks on play mode exit failed.");
 			}
+			// the game ended callback is gone, so the session ends here; the editor ends it again once PinMAME stopped
+			RealtimeOutputs.EndSession();
+		}
+
+		/// <summary>
+		/// Ends the real-time feed's session once PinMAME stopped, so what a callback that was still running at the stop
+		/// recorded after <see cref="StopForPlayModeExit"/> ended it goes off too, and a game start it reported doesn't
+		/// leave the feed reading a stopped ROM.
+		/// </summary>
+		public void EndRealtimeSessionAfterStop()
+		{
+			_isRunning = false;
+			RealtimeOutputs.EndSession();
 		}
 
 		internal static bool TryResetNvram(string romId, out string backup)
@@ -1080,11 +1093,17 @@ namespace VisualPinball.Engine.PinMAME
 				// teardown: the native side is stopped right after
 				Logger.Debug(e, "[PinMAME] Unsubscribe during shutdown ({Reason}) failed.", reason);
 			}
+			// the game ended callback is gone, so the session ends here, and again once PinMAME stopped: a callback that was
+			// still running may have recorded something after the first end
+			RealtimeOutputs.EndSession();
 
 			// PinmameStop may block (joins the emulation thread). Never do that on the Unity main thread.
 			System.Threading.Tasks.Task.Run(() => {
 				try {
 					_pinMame?.StopGame();
+					// a game start reported while stopping must not leave the feed reading a stopped ROM
+					_isRunning = false;
+					RealtimeOutputs.EndSession();
 				} catch (Exception e) {
 					Logger.Warn(e, "[PinMAME] StopGame ({Reason}) failed.", reason);
 				} finally {
