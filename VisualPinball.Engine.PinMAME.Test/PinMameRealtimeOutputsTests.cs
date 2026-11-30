@@ -937,7 +937,8 @@ namespace VisualPinball.Engine.PinMAME.Test
 			Assert.That(_sink.Changes, Is.EqualTo(new[] { (PinMameOutputKind.Switch, 33, 1), (PinMameOutputKind.Switch, 33, 0) }));
 			_sink.Changes.Clear();
 
-			for (var step = 0; step < 2; step++) {
+			// far enough that an order left unrefreshed would wrap past the feed's
+			for (var step = 0; step < 6; step++) {
 				AdvanceRing(1L << 28);
 				for (var poll = 0; poll < 1024; poll++) {
 					_outputs.Poll(true);
