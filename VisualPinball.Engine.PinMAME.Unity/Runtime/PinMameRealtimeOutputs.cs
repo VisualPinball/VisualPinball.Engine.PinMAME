@@ -290,6 +290,8 @@ namespace VisualPinball.Engine.PinMAME
 
 		// ---- the feed's tables: what the live receivers saw, and the order of the value. Poll only.
 		private readonly object _pollLock = new();
+		// a snapshot's last session check and its end, against a session change: a stop never waits for a whole poll
+		private readonly object _commitLock = new();
 		private int _pollEpoch;
 		private int _pollSinks;
 		private int _pollSessions;
@@ -624,7 +626,10 @@ namespace VisualPinball.Engine.PinMAME
 		/// <param name="numbering">How the game numbers switches and lamps, from its hardware generation.</param>
 		public void BeginSession(PinMameSwitchNumbering numbering)
 		{
-			Volatile.Write(ref _session, new Session(numbering, System.Array.Empty<int>(), System.Array.Empty<int>(), false));
+			// a snapshot that checked the old session ends before this, and one that didn't yet sees the new one
+			lock (_commitLock) {
+				Volatile.Write(ref _session, new Session(numbering, System.Array.Empty<int>(), System.Array.Empty<int>(), false));
+			}
 			Forget(true);
 			if (numbering != PinMameSwitchNumbering.Unknown) {
 				for (var index = 0; index < PinMameSwitchMatrix.StandardLamps; index++) {
@@ -694,8 +699,11 @@ namespace VisualPinball.Engine.PinMAME
 		/// </summary>
 		public void EndSession()
 		{
-			var session = Volatile.Read(ref _session);
-			Volatile.Write(ref _session, new Session(session.Numbering, session.Polled, System.Array.Empty<int>(), false));
+			// a snapshot that checked the old session ends before this, and one that didn't yet sees the new one
+			lock (_commitLock) {
+				var session = Volatile.Read(ref _session);
+				Volatile.Write(ref _session, new Session(session.Numbering, session.Polled, System.Array.Empty<int>(), false));
+			}
 			Forget(false);
 		}
 
@@ -810,10 +818,19 @@ namespace VisualPinball.Engine.PinMAME
 							sink.AbortSnapshot();
 							throw;
 						}
-						if (Volatile.Read(ref _session) == session) {
-							sink.EndSnapshot();
+						// a session change holds the lock only to swap the session, so contention means the game ends or restarts
+						if (Monitor.TryEnter(_commitLock)) {
+							try {
+								if (Volatile.Read(ref _session) == session) {
+									sink.EndSnapshot();
+								} else {
+									// the game ended or restarted meanwhile: the receivers get the next one's snapshot
+									sink.AbortSnapshot();
+								}
+							} finally {
+								Monitor.Exit(_commitLock);
+							}
 						} else {
-							// the game ended or restarted meanwhile: the receivers get the next one's snapshot
 							sink.AbortSnapshot();
 						}
 					}
