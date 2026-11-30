@@ -309,6 +309,7 @@ namespace VisualPinball.Engine.PinMAME
 		private int _fullScan;
 		private int _scanColumn;
 		private long _lastPollTimestamp;
+		private readonly System.Func<long> _clock;
 
 		// ---- PinMAME's lamp and GI state, the feed's backlog and the main-thread ring, under _readLock
 		private readonly object _readLock = new();
@@ -329,6 +330,8 @@ namespace VisualPinball.Engine.PinMAME
 		private readonly Entry[] _mainRing = new Entry[MainRingSize];
 		private int _mainCount;
 		private bool _mainOverflow;
+		// a reset since the last drain, queued or not: an overflow's diff then starts from nothing dispatched
+		private bool _mainReset;
 
 		// ---- main thread's view: what it dispatched. Under _readLock.
 		private readonly int[] _mainLamps = new int[TableSize];
@@ -340,9 +343,16 @@ namespace VisualPinball.Engine.PinMAME
 		private readonly int[] _lampOrder = new int[TableSize];
 		private readonly int[] _giOrder = new int[MaxGIs];
 
-		public PinMameRealtimeOutputs(IPinMameOutputReader reader)
+		public PinMameRealtimeOutputs(IPinMameOutputReader reader) : this(reader, Stopwatch.GetTimestamp)
+		{
+		}
+
+		/// <param name="reader">Reads PinMAME's lamps, GI strings and switches.</param>
+		/// <param name="clock">The time in <see cref="Stopwatch"/> ticks, which tells a late or stalled poll.</param>
+		internal PinMameRealtimeOutputs(IPinMameOutputReader reader, System.Func<long> clock)
 		{
 			_reader = reader;
+			_clock = clock;
 			for (var i = 0; i < EmulationRingSize; i++) {
 				_ring[i].Sequence = i;
 			}
@@ -363,16 +373,18 @@ namespace VisualPinball.Engine.PinMAME
 		/// </summary>
 		public void SetSink(IPinMameOutputSink sink)
 		{
+			// one handoff under the poll's lock: a poll publishes either all to the old sink or, from the new epoch on, all
+			// to the new one
 			lock (_readLock) {
 				_backlogCount = 0;
 				_backlogLost = 0;
 				Volatile.Write(ref _sink, sink);
-			}
-			Volatile.Write(ref _ringEnabled, sink != null ? 1 : 0);
-			Interlocked.Increment(ref _sinks);
-			Interlocked.Increment(ref _epoch);
-			if (sink != null) {
-				Volatile.Write(ref _feedResync, 1);
+				Volatile.Write(ref _ringEnabled, sink != null ? 1 : 0);
+				Interlocked.Increment(ref _sinks);
+				Interlocked.Increment(ref _epoch);
+				if (sink != null) {
+					Volatile.Write(ref _feedResync, 1);
+				}
 			}
 		}
 
@@ -408,7 +420,10 @@ namespace VisualPinball.Engine.PinMAME
 			}
 		}
 
-		/// <summary>Raises the orders the poll compares against to the window below the current one, so they never wrap past it.</summary>
+		/// <summary>
+		/// Raises every order that is compared later to the window below the current one, so none wraps past it: the feed's,
+		/// and the ones kept with the latest values, which producers compare a new value against and a resync publishes.
+		/// </summary>
 		private void KeepOrdersRecent()
 		{
 			var floor = CurrentOrder - OrderWindow;
@@ -416,6 +431,36 @@ namespace VisualPinball.Engine.PinMAME
 			Raise(_feedMechPositionOrders, floor);
 			Raise(_feedMechSpeedOrders, floor);
 			Raise(_feedSwitchOrders, floor);
+			Raise(_latestSolenoids, floor);
+			Raise(_latestMechPositions, floor);
+			Raise(_latestMechSpeeds, floor);
+			Raise(_latestSwitches, floor);
+		}
+
+		/// <summary>
+		/// Raises old orders of latest values to just below the feed's floor, keeping each value; a producer that stores
+		/// meanwhile wins. Below, because the feed has published each of these values or a newer one (a switch read back,
+		/// say), so a resync must not take one of them for a change.
+		/// </summary>
+		private static void Raise(long[] latest, int floor)
+		{
+			var order = floor - 1;
+			for (var i = 0; i < latest.Length; i++) {
+				while (true) {
+					var current = Interlocked.Read(ref latest[i]);
+					if (current != 0 && !IsNewer(order, OrderOf(current))) {
+						break;
+					}
+					var raised = Pack(ValueOf(current), order);
+					if (raised == 0) {
+						// 0 is the mark of a value never stored, which every value replaces
+						raised = Pack(0, order - 1);
+					}
+					if (Interlocked.CompareExchange(ref latest[i], raised, current) == current) {
+						break;
+					}
+				}
+			}
 		}
 
 		private static void Raise(int[] orders, int floor)
@@ -727,7 +772,7 @@ namespace VisualPinball.Engine.PinMAME
 				return;
 			}
 			try {
-				var now = Stopwatch.GetTimestamp();
+				var now = _clock();
 				var late = now - Volatile.Read(ref _lastPollTimestamp) > SlowPollTicks;
 				Volatile.Write(ref _lastPollTimestamp, now);
 
@@ -736,6 +781,11 @@ namespace VisualPinball.Engine.PinMAME
 					return;
 				}
 				try {
+					// the sink is set under this lock, so what this poll publishes goes to the one it belongs to
+					sink = Volatile.Read(ref _sink);
+					if (sink == null) {
+						return;
+					}
 					// taken before the drain: a session that starts later has values this poll may not have published
 					var session = Volatile.Read(ref _session);
 					ApplyPendingReset();
@@ -890,7 +940,10 @@ namespace VisualPinball.Engine.PinMAME
 			}
 		}
 
-		/// <summary>Publishes each element's latest value that is at least as new as what the feed has and differs from it.</summary>
+		/// <summary>
+		/// Publishes each element's latest value that is at least as new as what the feed has and differs from it. After an
+		/// overflow, a pulse queued while this runs can be lost with what overflowed; the final value is always right.
+		/// </summary>
 		private void ResyncFromLatest(IPinMameOutputSink sink)
 		{
 			for (var number = 1; number <= MaxSolenoids; number++) {
@@ -1128,7 +1181,7 @@ namespace VisualPinball.Engine.PinMAME
 		{
 			lock (_readLock) {
 				ApplyPendingReset();
-				if (Volatile.Read(ref _sink) == null || Stopwatch.GetTimestamp() - Volatile.Read(ref _lastPollTimestamp) > StalePollTicks) {
+				if (Volatile.Read(ref _sink) == null || _clock() - Volatile.Read(ref _lastPollTimestamp) > StalePollTicks) {
 					Read();
 				}
 				DrainMainThreadChanges(lamps, gis);
@@ -1231,10 +1284,10 @@ namespace VisualPinball.Engine.PinMAME
 
 		private void RecordMain(PinMameOutputKind kind, int number, int value)
 		{
-			if (_mainOverflow) {
-				return;
+			if (kind == (PinMameOutputKind)ResetMarker) {
+				_mainReset = true;
 			}
-			if (_mainCount == MainRingSize) {
+			if (_mainOverflow || _mainCount == MainRingSize) {
 				_mainOverflow = true;
 				return;
 			}
@@ -1251,6 +1304,12 @@ namespace VisualPinball.Engine.PinMAME
 
 			if (_mainOverflow) {
 				// too much to replay: dispatch what differs from the state table
+				if (_mainReset) {
+					// as the reset marker does: what was dispatched before it is history
+					_mainReset = false;
+					System.Array.Clear(_mainLamps, 0, _mainLamps.Length);
+					System.Array.Clear(_mainGIs, 0, _mainGIs.Length);
+				}
 				for (var number = 0; number < TableSize; number++) {
 					if (_lampKnown[number] && _mainLamps[number] != _lamps[number]) {
 						_mainLamps[number] = _lamps[number];
@@ -1268,6 +1327,8 @@ namespace VisualPinball.Engine.PinMAME
 				return;
 			}
 
+			// the markers in the ring apply the resets
+			_mainReset = false;
 			var lampCount = 0;
 			var giCount = 0;
 			for (var i = 0; i < _mainCount; i++) {

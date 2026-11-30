@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
+using System.Diagnostics;
 using System.Threading;
 using NUnit.Framework;
 
@@ -12,6 +13,7 @@ namespace VisualPinball.Engine.PinMAME.Test
 		private FakeReader _reader;
 		private RecordingSink _sink;
 		private PinMameRealtimeOutputs _outputs;
+		private long _now;
 
 		[SetUp]
 		public void SetUp()
@@ -54,6 +56,7 @@ namespace VisualPinball.Engine.PinMAME.Test
 		public void TheRestOfTheMatrixIsReadAColumnPerPoll()
 		{
 			// a Whitestar game whose built-in mech drives switches the table doesn't map, and a cabinet switch
+			UseClock();
 			_outputs.BeginSession(PinMameSwitchNumbering.Sequential);
 			_outputs.Prepare(new[] { 17 }, Array.Empty<int>());
 			Subscribe();
@@ -64,24 +67,27 @@ namespace VisualPinball.Engine.PinMAME.Test
 			}
 			Assert.That(_sink.Changes, Is.EquivalentTo(new[] { (PinMameOutputKind.Switch, 45, 1), (PinMameOutputKind.Switch, -3, 1) }));
 
-			// a poll reads the mapped switches and 8 of the matrix, not all of it (unless it came late, which a busy machine may do)
-			var reads = new List<int>();
+			// a poll on time reads the mapped switches and 8 of the matrix, not all of it
 			for (var i = 0; i < 20; i++) {
 				_reader.SwitchReads = 0;
 				_outputs.Poll(true);
-				reads.Add(_reader.SwitchReads);
+				Assert.That(_reader.SwitchReads, Is.EqualTo(1 + PinMameSwitchMatrix.Rows));
 			}
-			Assert.That(reads.Min(), Is.EqualTo(1 + PinMameSwitchMatrix.Rows));
 		}
 
 		[Test]
 		public void APollThatComesLateReadsTheWholeMatrix()
 		{
+			UseClock();
+			_outputs.BeginSession(PinMameSwitchNumbering.Wpc);
+			_outputs.Prepare(Array.Empty<int>(), Array.Empty<int>());
 			Subscribe();
+			_outputs.Poll(true);
+			_reader.SwitchReads = 0;
 			// the frame update polls when no simulation thread does
 			_reader.SetSwitch(45, true);
 			_reader.SetSwitch(158, true);
-			Thread.Sleep(5);
+			_now += Stopwatch.Frequency / 200;
 			_outputs.Poll(true);
 			Assert.That(_sink.Changes, Is.EquivalentTo(new[] { (PinMameOutputKind.Switch, 45, 1), (PinMameOutputKind.Switch, 158, 1) }));
 		}
@@ -844,6 +850,168 @@ namespace VisualPinball.Engine.PinMAME.Test
 			Assert.That(PinMameSwitchMatrix.TryIndex(PinMameSwitchNumbering.Sequential, 121, out _), Is.False);
 			Assert.That(PinMameSwitchMatrix.TryIndex(PinMameSwitchNumbering.Sequential, -8, out _), Is.False);
 			Assert.That(PinMameSwitchMatrix.TryIndex(PinMameSwitchNumbering.Unknown, 11, out _), Is.False);
+		}
+
+		[Test]
+		public void AValueThatDidNotChangeForALongRunDoesNotHideTheNextOne()
+		{
+			Subscribe();
+			_outputs.Solenoid(5, 1);
+			_outputs.Poll(true);
+			// more than 2^30 entries go through the ring while the solenoid stays on, with the poll refreshing the orders
+			for (var step = 0; step < 6; step++) {
+				AdvanceRing(1L << 28);
+				for (var poll = 0; poll < 1024; poll++) {
+					_outputs.Poll(true);
+				}
+			}
+			_outputs.Solenoid(5, 0);
+			_outputs.Poll(true);
+
+			// a receiver that starts now gets the solenoid's latest value
+			var late = new RecordingSink { Requested = true };
+			_outputs.SetSink(late);
+			_outputs.Poll(true);
+			Assert.That(late.Snapshot, Does.Contain((PinMameOutputKind.Solenoid, 5, 0)));
+		}
+
+		/// <summary>Moves the empty ring ahead as if that many entries had gone through it.</summary>
+		private void AdvanceRing(long entries)
+		{
+			var enqueue = Field("_enqueuePosition");
+			var dequeue = Field("_dequeuePosition");
+			var position = (long)enqueue.GetValue(_outputs);
+			Assert.That((long)dequeue.GetValue(_outputs), Is.EqualTo(position));
+			position += entries;
+			enqueue.SetValue(_outputs, position);
+			dequeue.SetValue(_outputs, position);
+			var ring = (Array)Field("_ring").GetValue(_outputs);
+			for (var offset = 0; offset < ring.Length; offset++) {
+				var next = position + offset;
+				var index = (int)(next % ring.Length);
+				var slot = ring.GetValue(index);
+				slot.GetType().GetField("Sequence").SetValue(slot, next);
+				ring.SetValue(slot, index);
+			}
+		}
+
+		[Test]
+		public void ARestartWhileTheMainThreadLagsStillDispatchesTheNewGamesLamps()
+		{
+			var lamps = new List<PinMameOutputChange>();
+			var gis = new List<PinMameOutputChange>();
+			_reader.Lamps.Enqueue((11, 1));
+			_outputs.ReadOnMainThread(lamps, gis);
+			Assert.That(lamps.Select(l => (l.Id, l.Value)), Is.EqualTo(new[] { (11, 1) }));
+
+			// the main thread stalls while the game runs on, until it restarts, and the new game turns lamp 11 on again
+			Subscribe();
+			for (var round = 0; round < PinMameRealtimeOutputs.MainRingSize / 1000 + 1; round++) {
+				for (var number = 20; number < 1020; number++) {
+					_reader.Lamps.Enqueue((number, round & 1));
+				}
+				_outputs.Poll(true);
+			}
+			_outputs.EndSession();
+			_outputs.BeginRun();
+			_outputs.BeginSession(PinMameSwitchNumbering.Wpc);
+			_outputs.Prepare(Array.Empty<int>(), Array.Empty<int>());
+			_reader.Lamps.Enqueue((11, 1));
+			_outputs.Poll(true);
+
+			_outputs.ReadOnMainThread(lamps, gis);
+			Assert.That(lamps.Select(l => (l.Id, l.Value)), Does.Contain((11, 1)));
+		}
+
+		[Test]
+		public void ASwitchReadBackAfterALongRunIsNotReplayedByAnOverflow()
+		{
+			_outputs.Prepare(new[] { 33 }, Array.Empty<int>());
+			Subscribe();
+			// the engine closes switch 33, then the game opens it itself, which the poll reads back
+			_outputs.Switch(33, true);
+			_reader.SetSwitch(33, true);
+			_outputs.Poll(true);
+			_reader.SetSwitch(33, false);
+			_outputs.Poll(true);
+			Assert.That(_sink.Changes, Is.EqualTo(new[] { (PinMameOutputKind.Switch, 33, 1), (PinMameOutputKind.Switch, 33, 0) }));
+			_sink.Changes.Clear();
+
+			for (var step = 0; step < 2; step++) {
+				AdvanceRing(1L << 28);
+				for (var poll = 0; poll < 1024; poll++) {
+					_outputs.Poll(true);
+				}
+			}
+			for (var i = 0; i < PinMameRealtimeOutputs.EmulationRingSize + 10; i++) {
+				_outputs.Solenoid(40, i & 1);
+			}
+			_outputs.Poll(true);
+			_outputs.Poll(true);
+			Assert.That(_sink.Changes.Where(e => e.Item1 == PinMameOutputKind.Switch), Is.Empty);
+		}
+
+		[Test]
+		public void ARestartThatFitTheMainRingBeforeItOverflowedStillDispatchesTheNewGamesLamps()
+		{
+			var lamps = new List<PinMameOutputChange>();
+			var gis = new List<PinMameOutputChange>();
+			_reader.Lamps.Enqueue((11, 1));
+			_outputs.ReadOnMainThread(lamps, gis);
+
+			// the main thread stalls; the ring has room for the restart's markers, then overflows with the new game's lamps
+			Subscribe();
+			var fill = PinMameRealtimeOutputs.MainRingSize - 2;
+			for (var number = 0; number < fill; number++) {
+				_reader.Lamps.Enqueue((20 + number % 40, number / 40 & 1));
+			}
+			while (_reader.Lamps.Count > 0) {
+				_outputs.Poll(true);
+			}
+			_outputs.EndSession();
+			_outputs.BeginRun();
+			_outputs.BeginSession(PinMameSwitchNumbering.Wpc);
+			_outputs.Prepare(Array.Empty<int>(), Array.Empty<int>());
+			_reader.Lamps.Enqueue((11, 1));
+			_reader.Lamps.Enqueue((12, 1));
+			_outputs.Poll(true);
+
+			_outputs.ReadOnMainThread(lamps, gis);
+			Assert.That(lamps.Select(l => (l.Id, l.Value)), Does.Contain((11, 1)));
+		}
+
+		[Test]
+		public void AValueDroppedWhileTheRingReopensIsRecovered()
+		{
+			Subscribe();
+			for (var i = 0; i < PinMameRealtimeOutputs.EmulationRingSize + 10; i++) {
+				_outputs.Solenoid(40, i & 1);
+			}
+			// as the poll reopens the ring, a producer that passed the open check reserves a slot, and another one, still
+			// seeing the ring full, drops coil 28's change
+			var done = false;
+			(long position, int order) stalled = default;
+			_sink.OnChange = () => {
+				if (!done && _sink.Changes[_sink.Changes.Count - 1].Item1 == PinMameOutputKind.Overflow) {
+					done = true;
+					stalled = ReserveSlot();
+					var latest = (long[])Field("_latestSolenoids").GetValue(_outputs);
+					var order = (int)((long)Field("_enqueuePosition").GetValue(_outputs) * 2);
+					latest[28] = (long)order << 32 | 1u;
+				}
+			};
+			_outputs.Poll(true);
+			FinishSlot(stalled, PinMameOutputKind.Solenoid, 41, 1);
+			_outputs.Poll(true);
+			Assert.That(done, Is.True);
+			Assert.That(_sink.Changes, Does.Contain((PinMameOutputKind.Solenoid, 28, 1)));
+		}
+
+		/// <summary>Polls with a clock that moves only when the test moves it.</summary>
+		private void UseClock()
+		{
+			_now = Stopwatch.Frequency * 10;
+			_outputs = new PinMameRealtimeOutputs(_reader, () => _now);
 		}
 
 		private void Subscribe()
