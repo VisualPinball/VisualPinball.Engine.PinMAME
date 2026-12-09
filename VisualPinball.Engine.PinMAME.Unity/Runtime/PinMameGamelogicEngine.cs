@@ -88,9 +88,10 @@ namespace VisualPinball.Engine.PinMAME
 		private PinMameCompatibleRom[] _compatibleRoms = Array.Empty<PinMameCompatibleRom>();
 
 		// the ROM started, which is romId unless the player substituted a compatible one
-		private string _runningRomId;
-		private string _romSubstitute;
-		private string _gameRomFolders;
+		// runtime only: a domain reload would bring them back as empty strings, which PinMAME takes as no folder
+		[NonSerialized] private string _runningRomId;
+		[NonSerialized] private string _romSubstitute;
+		[NonSerialized] private string _gameRomFolders;
 		// the compatible ROM chosen in place of the table's one counts from the moment it's chosen, so the plugins prepared
 		// after PinMAME's (the DMD's colorization) see it before OnInit
 		private string RunningRom => !string.IsNullOrEmpty(_runningRomId) ? _runningRomId : !string.IsNullOrWhiteSpace(_romSubstitute) ? _romSubstitute : romId;
@@ -690,9 +691,9 @@ namespace VisualPinball.Engine.PinMAME
 		// Diagnostics. The native library is loaded once per process, so its version is static.
 		private static string _nativeVersion;
 		private static string _nativeLibraryPath;
-		private string _romFolder;
-		private string _nvramFolder;
-		private string _configFolder;
+		[NonSerialized] private string _romFolder;
+		[NonSerialized] private string _nvramFolder;
+		[NonSerialized] private string _configFolder;
 		private bool? _romAuditPassed;
 		private bool _romKnown = true;
 		private bool _romMissingReported;
