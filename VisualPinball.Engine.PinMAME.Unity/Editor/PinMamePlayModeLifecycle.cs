@@ -82,7 +82,7 @@ namespace VisualPinball.Engine.PinMAME.Editor
 				// Stop simulation before joining the emulation thread. Include inactive tables,
 				// which may have been disabled during a scene or packaged table replacement.
 				try {
-					var sims = UnityEngine.Object.FindObjectsByType<VisualPinball.Unity.Simulation.SimulationThreadComponent>(FindObjectsInactive.Include, FindObjectsSortMode.None);
+					var sims = UnityEngine.Object.FindObjectsByType<VisualPinball.Unity.Simulation.SimulationThreadComponent>(FindObjectsInactive.Include);
 					for (var i = 0; i < sims.Length; i++) {
 						sims[i].StopSimulation();
 					}
@@ -94,7 +94,7 @@ namespace VisualPinball.Engine.PinMAME.Editor
 				// flags: Unity preserves private fields when hot-reloading scene components.
 				if (EditorApplication.isPlaying) {
 					try {
-						var engines = UnityEngine.Object.FindObjectsByType<VisualPinball.Engine.PinMAME.PinMameGamelogicEngine>(FindObjectsInactive.Include, FindObjectsSortMode.None);
+						var engines = UnityEngine.Object.FindObjectsByType<VisualPinball.Engine.PinMAME.PinMameGamelogicEngine>(FindObjectsInactive.Include);
 						for (var i = 0; i < engines.Length; i++) {
 							engines[i].StopForPlayModeExit();
 						}
@@ -115,7 +115,7 @@ namespace VisualPinball.Engine.PinMAME.Editor
 				// no callback runs anymore: what one recorded during the stop goes off as well
 				if (EditorApplication.isPlaying) {
 					try {
-						var engines = UnityEngine.Object.FindObjectsByType<VisualPinball.Engine.PinMAME.PinMameGamelogicEngine>(FindObjectsInactive.Include, FindObjectsSortMode.None);
+						var engines = UnityEngine.Object.FindObjectsByType<VisualPinball.Engine.PinMAME.PinMameGamelogicEngine>(FindObjectsInactive.Include);
 						for (var i = 0; i < engines.Length; i++) {
 							engines[i].EndRealtimeSessionAfterStop();
 						}
