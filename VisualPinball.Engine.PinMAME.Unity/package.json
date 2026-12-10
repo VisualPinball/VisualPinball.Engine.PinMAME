@@ -7,10 +7,10 @@
     "Unity",
     "PinMAME"
   ],
-  "unity": "6000.5",
+  "unity": "6000.7",
   "unityRelease": "0f1",
   "dependencies": {
-    "com.unity.nuget.newtonsoft-json": "3.2.1",
+    "com.unity.nuget.newtonsoft-json": "3.2.2",
     "org.visualpinball.engine.unity": "0.0.1-preview.212"
   },
   "author": "freezy <freezy@vpdb.io>",

@@ -436,7 +436,7 @@ namespace VisualPinball.Engine.PinMAME.Editor
 
 			EditorGUI.BeginDisabledGroup(string.IsNullOrWhiteSpace(_gle.romId));
 			if (GUILayout.Button("Create Displays")) {
-				var sceneDisplays = FindObjectsOfType<DisplayComponent>();
+				var sceneDisplays = FindObjectsByType<DisplayComponent>();
 				if (sceneDisplays.Length > 0) {
 					if (EditorUtility.DisplayDialog("PinMAME", "This will re-position all your displays, if you have any. You sure you want to do that?", "Yes", "No")) {
 						CreateDisplays(sceneDisplays);
