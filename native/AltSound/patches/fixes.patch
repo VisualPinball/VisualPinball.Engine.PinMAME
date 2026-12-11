@@ -43,6 +43,22 @@ index c0a570b..58eb5c9 100644
  	// master volume accessor/mutator
  	void setMasterVol(const float vol_in);
  	static float getMasterVol();
+diff --git a/src/gsound_processor.cpp b/src/gsound_processor.cpp
+index 9ff57e9..2bbc895 100644
+--- a/src/gsound_processor.cpp
++++ b/src/gsound_processor.cpp
+@@ -368,6 +368,11 @@ void GSoundProcessor::init()
+ 
+ 	if (!loadSamples()) {
+ 		ALT_ERROR(1, "FAILED GSoundProcessor::loadSamples()");
++		is_initialized = false;
++
++		ALT_OUTDENT;
++		ALT_DEBUG(0, "END GSoundProcessor::init()");
++		return;
+ 	}
+ 	ALT_INFO(1, "SUCCESS: GSoundProcessor::loadSamples()");
+ 
 diff --git a/src/gsound_processor.hpp b/src/gsound_processor.hpp
 index 04c0c5a..dbcf057 100644
 --- a/src/gsound_processor.hpp
