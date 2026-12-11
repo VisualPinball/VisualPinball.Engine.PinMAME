@@ -17,7 +17,7 @@
   <ItemGroup>
     <PackageReference Include="PinMame" Version="$(PinMameVersion)" />
     <PackageReference Include="PinMame.Native" Version="$(PinMameNativeVersion)" />
-    <PackageReference Include="VisualPinball.Engine" Version="0.0.1-preview.105" /> 
+    <PackageReference Include="VisualPinball.Engine" Version="0.0.1-preview.130" /> 
     <!-- Uncomment when doing local dev -->
     <!-- <Reference Include="VisualPinball.Engine">
       <HintPath>..\..\VisualPinball.Engine\VisualPinball.Engine\.bin\Release\netstandard2.1\VisualPinball.Engine.dll</HintPath>
