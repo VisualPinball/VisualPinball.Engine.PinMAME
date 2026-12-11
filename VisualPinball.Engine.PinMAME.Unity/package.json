@@ -11,7 +11,7 @@
   "unityRelease": "0f1",
   "dependencies": {
     "com.unity.nuget.newtonsoft-json": "3.2.2",
-    "org.visualpinball.engine.unity": "0.0.1-preview.212"
+    "org.visualpinball.engine.unity": "0.0.1-preview.285"
   },
   "author": "freezy <freezy@vpdb.io>",
   "contributors": [

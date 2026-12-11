@@ -1019,11 +1019,14 @@ namespace VisualPinball.Engine.PinMAME
 
 		private void DispatchCoil(PendingCoilDispatch coil)
 		{
-			var handler = OnCoilChanged;
-			if (handler == null || coil.CoilIds == null) {
+			if (coil.CoilIds == null) {
 				return;
 			}
 			for (var i = 0; i < coil.CoilIds.Length; i++) {
+				var handler = OnCoilChanged;
+				if (handler == null) {
+					return;
+				}
 				try {
 					handler.Invoke(this, new CoilEventArgs(coil.CoilIds[i], coil.Intensity));
 				} catch (Exception e) {

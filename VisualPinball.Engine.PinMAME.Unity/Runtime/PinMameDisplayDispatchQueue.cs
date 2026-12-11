@@ -251,16 +251,25 @@ namespace VisualPinball.Engine.PinMAME
 				return false;
 			}
 
-			var bytesToCopy = System.Math.Min(copyLength, slot.Bytes.Length);
-			if (bytesToCopy > 0) {
-				Marshal.Copy(framePtr, slot.Bytes, 0, bytesToCopy);
-			}
-			if (bytesToCopy < slot.Bytes.Length) {
-				Array.Clear(slot.Bytes, bytesToCopy, slot.Bytes.Length - bytesToCopy);
-			}
+			var published = false;
+			try {
+				var bytesToCopy = System.Math.Min(copyLength, slot.Bytes.Length);
+				if (bytesToCopy > 0) {
+					Marshal.Copy(framePtr, slot.Bytes, 0, bytesToCopy);
+				}
+				if (bytesToCopy < slot.Bytes.Length) {
+					Array.Clear(slot.Bytes, bytesToCopy, slot.Bytes.Length - bytesToCopy);
+				}
 
-			droppedOldest = PublishProducerSlot(channel, generation, slot, format, formatKey);
-			return true;
+				published = PublishProducerSlot(channel, generation, slot, format, formatKey, out droppedOldest);
+				return published;
+			} finally {
+				if (!published) {
+					lock (_lock) {
+						generation.PushFreeSlot(slot);
+					}
+				}
+			}
 		}
 
 		public bool TryEnqueueFrame(int index, TFormat format, int formatKey, ReadOnlySpan<byte> frameBytes)
@@ -279,16 +288,25 @@ namespace VisualPinball.Engine.PinMAME
 				return false;
 			}
 
-			var bytesToCopy = System.Math.Min(frameBytes.Length, slot.Bytes.Length);
-			if (bytesToCopy > 0) {
-				frameBytes.Slice(0, bytesToCopy).CopyTo(slot.Bytes);
-			}
-			if (bytesToCopy < slot.Bytes.Length) {
-				Array.Clear(slot.Bytes, bytesToCopy, slot.Bytes.Length - bytesToCopy);
-			}
+			var published = false;
+			try {
+				var bytesToCopy = System.Math.Min(frameBytes.Length, slot.Bytes.Length);
+				if (bytesToCopy > 0) {
+					frameBytes.Slice(0, bytesToCopy).CopyTo(slot.Bytes);
+				}
+				if (bytesToCopy < slot.Bytes.Length) {
+					Array.Clear(slot.Bytes, bytesToCopy, slot.Bytes.Length - bytesToCopy);
+				}
 
-			droppedOldest = PublishProducerSlot(channel, generation, slot, format, formatKey);
-			return true;
+				published = PublishProducerSlot(channel, generation, slot, format, formatKey, out droppedOldest);
+				return published;
+			} finally {
+				if (!published) {
+					lock (_lock) {
+						generation.PushFreeSlot(slot);
+					}
+				}
+			}
 		}
 
 		public bool TryPeekNextSequence(long maxSequence, out long nextSequence)
@@ -457,8 +475,9 @@ namespace VisualPinball.Engine.PinMAME
 			}
 		}
 
-		private bool PublishProducerSlot(DisplayChannel channel, DisplayGeneration generation, FrameSlot slot, TFormat format, int formatKey)
+		private bool PublishProducerSlot(DisplayChannel channel, DisplayGeneration generation, FrameSlot slot, TFormat format, int formatKey, out bool droppedOldest)
 		{
+			droppedOldest = false;
 			if (!slot.HasCachedFrame || slot.CachedFormatKey != formatKey) {
 				slot.CachedFrame = _frameFactory(generation.DisplayId, format, slot.Bytes);
 				slot.CachedFormatKey = formatKey;
@@ -466,11 +485,10 @@ namespace VisualPinball.Engine.PinMAME
 			}
 
 			lock (_lock) {
-				if (generation.Cleared) {
+				if (generation.Cleared || !ReferenceEquals(channel.CurrentGeneration, generation)) {
 					return false;
 				}
 
-				var droppedOldest = false;
 				if (channel.PendingCount == _pendingCapacity) {
 					var evicted = channel.DequeuePending();
 					_pendingTotalCount--;
@@ -484,7 +502,7 @@ namespace VisualPinball.Engine.PinMAME
 				channel.EnqueuePending(slot);
 				_pendingTotalCount++;
 				Volatile.Write(ref _volatilePendingCount, _pendingTotalCount);
-				return droppedOldest;
+				return true;
 			}
 		}
 

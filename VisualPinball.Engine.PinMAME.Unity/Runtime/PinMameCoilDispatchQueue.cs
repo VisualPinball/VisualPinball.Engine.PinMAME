@@ -67,15 +67,14 @@ namespace VisualPinball.Engine.PinMAME
 
 				if (hasCoil && (!hasDisplay || coilSeq < displaySeq)) {
 					var coilLimit = hasDisplay ? displaySeq - 1 : maxSequence;
-					var flushReconcile = !hasDisplay;
-					var drained = coilQueue.DrainUpTo(coilLimit, flushReconcile, onCoil, onError);
+					var drained = coilQueue.DrainUpTo(coilLimit, flushReconcile: true, onCoil, onError);
 					if (drained == 0 && !hasDisplay) {
 						break;
 					}
 				} else {
-					// Bound display dequeue by the competing real coil sequence so concurrent eviction
+					// Bound display dequeue by the competing coil sequence so concurrent eviction
 					// of the peeked display frame cannot pull a newer frame ahead of an older coil edge.
-					var displayLimit = hasCoil && coilSeq <= maxSequence ? coilSeq - 1 : maxSequence;
+					var displayLimit = hasCoil ? coilSeq - 1 : maxSequence;
 					if (!displayQueue.TryDrainOne(displayLimit, onDisplayConfig, onDisplayFrame, onError)) {
 						if (!hasCoil) {
 							break;
@@ -208,16 +207,20 @@ namespace VisualPinball.Engine.PinMAME
 			}
 
 			lock (_lock) {
+				var bestSequence = long.MaxValue;
 				if (_count > 0) {
 					var headSeq = _ring[_head].Sequence;
 					if (headSeq <= maxSequence) {
-						nextSequence = headSeq;
-						return true;
+						bestSequence = headSeq;
 					}
 				}
 
-				if (_reconcilePending && HasEligibleReconcileLocked(maxSequence)) {
-					nextSequence = long.MaxValue;
+				if (_reconcilePending && TryGetEarliestEligibleReconcileSequenceLocked(maxSequence, out var reconcileSeq) && reconcileSeq < bestSequence) {
+					bestSequence = reconcileSeq;
+				}
+
+				if (bestSequence != long.MaxValue) {
+					nextSequence = bestSequence;
 					return true;
 				}
 
@@ -238,6 +241,7 @@ namespace VisualPinball.Engine.PinMAME
 			}
 
 			var drained = 0;
+			var ringDrained = 0;
 			lock (_lock) {
 				while (_count > 0 && _ring[_head].Sequence <= maxSequence) {
 					var entry = _ring[_head];
@@ -253,6 +257,7 @@ namespace VisualPinball.Engine.PinMAME
 					EnsureScratchCapacity(drained + 1);
 					_drainScratch[drained++] = entry;
 				}
+				ringDrained = drained;
 
 				// Reconcile any evicted solenoid whose latest state is <= maxSequence even when
 				// newer events (> maxSequence) have already arrived in the ring. Also clear stale
@@ -266,6 +271,12 @@ namespace VisualPinball.Engine.PinMAME
 				}
 
 				Volatile.Write(ref _volatilePendingWork, _count + (_reconcilePending ? 1 : 0));
+			}
+
+			// Reconciled entries may carry sequences earlier than surviving ring entries (or unordered
+			// relative to one another); restore exact capture sequence order before invoking callbacks.
+			if (drained > ringDrained && drained > 1) {
+				SortBySequence(_drainScratch, drained);
 			}
 
 			for (var i = 0; i < drained; i++) {
@@ -389,23 +400,30 @@ namespace VisualPinball.Engine.PinMAME
 			_reconcilePending = false;
 		}
 
-		private bool HasEligibleReconcileLocked(long maxSequence)
+		private bool TryGetEarliestEligibleReconcileSequenceLocked(long maxSequence, out long earliestSequence)
 		{
+			var best = long.MaxValue;
 			for (var i = 0; i < _dirtyReconcileCount; i++) {
 				ref var latest = ref _denseLatest[_dirtyReconcileIds[i]];
-				if (latest.NeedsReconcile && latest.Sequence <= maxSequence) {
-					return true;
+				if (latest.NeedsReconcile && latest.Sequence <= maxSequence && latest.Sequence < best) {
+					best = latest.Sequence;
 				}
 			}
 
 			if (_overflowReconcileIds != null && _overflowLatest != null) {
 				for (var i = 0; i < _overflowReconcileIds.Count; i++) {
-					if (_overflowLatest.TryGetValue(_overflowReconcileIds[i], out var latest) && latest.NeedsReconcile && latest.Sequence <= maxSequence) {
-						return true;
+					if (_overflowLatest.TryGetValue(_overflowReconcileIds[i], out var latest) && latest.NeedsReconcile && latest.Sequence <= maxSequence && latest.Sequence < best) {
+						best = latest.Sequence;
 					}
 				}
 			}
 
+			if (best != long.MaxValue) {
+				earliestSequence = best;
+				return true;
+			}
+
+			earliestSequence = 0;
 			return false;
 		}
 
@@ -477,6 +495,43 @@ namespace VisualPinball.Engine.PinMAME
 				newCapacity *= 2;
 			}
 			Array.Resize(ref _drainScratch, newCapacity);
+		}
+
+		private static void SortBySequence(PendingCoilDispatch[] items, int count)
+		{
+			// In-place iterative heapsort: O(n log n) worst-case with zero allocations
+			// on both CoreCLR and Unity Mono (unlike Array.Sort which allocates Comparison<T> on Mono).
+			for (var start = (count / 2) - 1; start >= 0; start--) {
+				SiftDown(items, start, count);
+			}
+			for (var end = count - 1; end > 0; end--) {
+				var tmp = items[0];
+				items[0] = items[end];
+				items[end] = tmp;
+				SiftDown(items, 0, end);
+			}
+		}
+
+		private static void SiftDown(PendingCoilDispatch[] items, int root, int count)
+		{
+			while (true) {
+				var left = (root << 1) + 1;
+				if (left >= count) {
+					return;
+				}
+				var largest = left;
+				var right = left + 1;
+				if (right < count && items[right].Sequence > items[left].Sequence) {
+					largest = right;
+				}
+				if (items[largest].Sequence <= items[root].Sequence) {
+					return;
+				}
+				var tmp = items[root];
+				items[root] = items[largest];
+				items[largest] = tmp;
+				root = largest;
+			}
 		}
 	}
 }
