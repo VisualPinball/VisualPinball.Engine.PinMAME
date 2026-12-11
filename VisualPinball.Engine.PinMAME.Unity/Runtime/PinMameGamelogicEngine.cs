@@ -29,6 +29,8 @@ using System.Threading;
 using System.Threading.Tasks;
 using NLog;
 using PinMame;
+using Unity.Collections;
+using Unity.Collections.LowLevel.Unsafe;
 using UnityEngine;
 using UnityEngine.InputSystem;
 using VisualPinball.Engine.Game.Engines;
@@ -418,11 +420,8 @@ namespace VisualPinball.Engine.PinMAME
 
 		public void WriteSharedState(ref SimulationState.Snapshot snapshot)
 		{
-			lock (_outputStateLock) {
-				snapshot.CoilCount = CopyCoilStates(ref snapshot);
-				snapshot.LampCount = CopyLampStates(ref snapshot);
-				snapshot.GICount = CopyGiStates(ref snapshot);
-			}
+			var target = new SnapshotOutputTarget(snapshot.CoilStates, snapshot.LampStates, snapshot.GIStates, snapshot.PublishSequence, snapshot.PhysicsStateVersion);
+			_sharedOutputs.WriteTo(ref target, out snapshot.CoilCount, out snapshot.LampCount, out snapshot.GICount);
 		}
 
 		public void ApplySharedState(in SimulationState.Snapshot snapshot)
@@ -431,36 +430,111 @@ namespace VisualPinball.Engine.PinMAME
 				return;
 			}
 
-			_sharedLampPlaybackActive = true;
+			if (Interlocked.Exchange(ref _appliedStatesResetPending, 0) != 0) {
+				ResetAppliedStatesOnMainThread();
+			}
+
+			Volatile.Write(ref _sharedLampPlaybackActive, true);
+
+			if (snapshot.PublishSequence != 0 && snapshot.PublishSequence == _lastAppliedPublishSequence) {
+				return;
+			}
 
 			for (var i = 0; i < snapshot.LampCount; i++) {
 				var lamp = snapshot.LampStates[i];
-				if (!_pinMameIdToLampIdMapping.TryGetValue(lamp.Id, out var lampIds)) {
+				if (!_lampMappings.TryGetMappings(lamp.Id, out var lampIds)) {
 					continue;
 				}
-				if (_lastAppliedLampStates.TryGetValue(lamp.Id, out var currentValue) && currentValue == lamp.Value) {
+				if (!_lastAppliedLamps.TryMarkChanged(lamp.Id, lamp.Value)) {
 					continue;
 				}
 
-				_lastAppliedLampStates[lamp.Id] = lamp.Value;
-				foreach (var lampId in lampIds) {
-					_player.SetLamp(lampId, lamp.Value, LampSource.Lamp);
+				for (var j = 0; j < lampIds.Length; j++) {
+					_player.SetLamp(lampIds[j], lamp.Value, LampSource.Lamp);
 				}
 			}
 
 			for (var i = 0; i < snapshot.GICount; i++) {
 				var gi = snapshot.GIStates[i];
-				if (!_pinMameIdToGiIdMapping.TryGetValue(gi.Id, out var giIds)) {
+				if (!_giMappings.TryGetMappings(gi.Id, out var giIds)) {
 					continue;
 				}
-				if (_lastAppliedGiStates.TryGetValue(gi.Id, out var currentValue) && currentValue == gi.Value) {
+				if (!_lastAppliedGis.TryMarkChanged(gi.Id, gi.Value)) {
 					continue;
 				}
 
-				_lastAppliedGiStates[gi.Id] = gi.Value;
-				foreach (var giId in giIds) {
-					_player.SetLamp(giId, gi.Value, LampSource.GI);
+				for (var j = 0; j < giIds.Length; j++) {
+					_player.SetLamp(giIds[j], gi.Value, LampSource.GI);
 				}
+			}
+
+			_lastAppliedPublishSequence = snapshot.PublishSequence;
+		}
+
+		private void ResetAppliedStatesOnMainThread()
+		{
+			_lastAppliedLamps.Clear();
+			_lastAppliedGis.Clear();
+			_lastAppliedPublishSequence = 0;
+		}
+
+		private struct SnapshotOutputTarget : ISharedOutputTarget
+		{
+			private NativeArray<SimulationState.CoilState> _coils;
+			private NativeArray<SimulationState.LampState> _lamps;
+			private NativeArray<SimulationState.GIState> _gis;
+
+			public unsafe SnapshotOutputTarget(
+				NativeArray<SimulationState.CoilState> coils,
+				NativeArray<SimulationState.LampState> lamps,
+				NativeArray<SimulationState.GIState> gis,
+				long publishSequence,
+				int physicsStateVersion)
+			{
+				_coils = coils;
+				_lamps = lamps;
+				_gis = gis;
+				CoilBufferKey = coils.IsCreated ? (IntPtr)coils.GetUnsafeReadOnlyPtr() : IntPtr.Zero;
+				CoilCapacity = coils.IsCreated ? coils.Length : 0;
+				LampBufferKey = lamps.IsCreated ? (IntPtr)lamps.GetUnsafeReadOnlyPtr() : IntPtr.Zero;
+				LampCapacity = lamps.IsCreated ? lamps.Length : 0;
+				GiBufferKey = gis.IsCreated ? (IntPtr)gis.GetUnsafeReadOnlyPtr() : IntPtr.Zero;
+				GiCapacity = gis.IsCreated ? gis.Length : 0;
+				SnapshotPublishSequence = publishSequence;
+				SnapshotPhysicsStateVersion = physicsStateVersion;
+			}
+
+			public IntPtr CoilBufferKey { get; }
+			public int CoilCapacity { get; }
+			public IntPtr LampBufferKey { get; }
+			public int LampCapacity { get; }
+			public IntPtr GiBufferKey { get; }
+			public int GiCapacity { get; }
+			public long SnapshotPublishSequence { get; }
+			public int SnapshotPhysicsStateVersion { get; }
+
+			public void WriteCoil(int index, int id, byte isActive)
+			{
+				_coils[index] = new SimulationState.CoilState {
+					Id = id,
+					IsActive = isActive,
+				};
+			}
+
+			public void WriteLamp(int index, int id, float value)
+			{
+				_lamps[index] = new SimulationState.LampState {
+					Id = id,
+					Value = value,
+				};
+			}
+
+			public void WriteGi(int index, int id, float value)
+			{
+				_gis[index] = new SimulationState.GIState {
+					Id = id,
+					Value = value,
+				};
 			}
 		}
 
@@ -487,10 +561,13 @@ namespace VisualPinball.Engine.PinMAME
 		// one PinMAME output can drive several mapping rows (e.g. "19" and the "c_game_on" alias)
 		private Dictionary<int, List<string>> _pinMameIdToCoilIdMapping = new();
 		private Dictionary<string, int> _coilIdToPinMameIdMapping = new();
+		private readonly PinMameIndexedMappingTable _coilMappings = new(PinMameSharedOutputState.CoilTableSize);
 
 		private volatile GamelogicEngineLamp[] _requestedLamps = Array.Empty<GamelogicEngineLamp>();
 		private Dictionary<int, List<string>> _pinMameIdToLampIdMapping = new();
 		private Dictionary<int, List<string>> _pinMameIdToGiIdMapping = new();
+		private readonly PinMameIndexedMappingTable _lampMappings = new(PinMameSharedOutputState.LampTableSize);
+		private readonly PinMameIndexedMappingTable _giMappings = new(PinMameSharedOutputState.GiTableSize);
 		private volatile bool _runtimeCachesBuilt;
 
 		private volatile bool _isRunning;
@@ -499,7 +576,12 @@ namespace VisualPinball.Engine.PinMAME
 		private readonly int[] _liveSwitchWrites = new int[PinMameRealtimeOutputs.TableSize];
 		private readonly int[] _liveSwitchValues = new int[PinMameRealtimeOutputs.TableSize];
 		private int _numMechs;
-		private Dictionary<int, byte[]> _frameBuffer = new();
+		private static readonly Func<string, DisplayFrameFormat, byte[], DisplayFrameData> DisplayFrameFactory =
+			(id, format, bytes) => new DisplayFrameData(id, format, bytes);
+		private readonly PinMameDispatchSequence _dispatchSequence = new();
+		private PinMameDisplayDispatchQueue<DisplayFrameFormat, DisplayFrameData> _displayDispatchQueue;
+		private readonly string[] _dmdDisplayIdCache = new string[16];
+		private readonly string[] _segDisplayIdCache = new string[16];
 		private volatile DisplayFrameFormat _requestedDmdFrameFormat = DisplayFrameFormat.Dmd8;
 
 		private static readonly Logger Logger = LogManager.GetCurrentClassLogger();
@@ -509,11 +591,16 @@ namespace VisualPinball.Engine.PinMAME
 
 		private readonly Queue<Action> _dispatchQueue = new();
 		private readonly List<Action> _pendingDispatchCallbacks = new();
-		private readonly object _displayStateLock = new();
-		private readonly object _outputStateLock = new();
+		private PinMameCoilDispatchQueue _coilDispatchQueue;
+		private Action<PinMameDisplayConfigEvent> _onDisplayConfigDrained;
+		private Action<DisplayFrameData> _onDisplayFrameDrained;
+		private Action<PendingCoilDispatch> _onCoilDrained;
+		private Action<Exception> _onDispatchError;
 		private readonly ConcurrentQueue<CoilEventArgs> _simulationCoilDispatchQueue = new();
 		private int _simulationCoilDispatchQueueSize;
 		private bool _dispatchQueueWarningIssued;
+		private bool _coilQueueWarningIssued;
+		private bool _coilQueueDropWarningIssued;
 		private bool _simulationCoilQueueWarningIssued;
 		private bool _simulationCoilQueueDropWarningIssued;
 		private long _solenoidDelayStartTimestampUsec;
@@ -523,16 +610,16 @@ namespace VisualPinball.Engine.PinMAME
 		private long _pinMamePerfWindowStartTicks = Stopwatch.GetTimestamp();
 		private int _pinMameCallbacksInWindow;
 		private float _pinMameCallbackRateHz;
-		private readonly Dictionary<int, bool> _sharedCoilStates = new();
+		private readonly PinMameSharedOutputState _sharedOutputs = new();
 		// Solenoid callbacks report 0/1 for binary coils, but 0-255 for PWM-integrated
 		// (modulated) coils on WPC/SAM ROMs. We can't tell from a single value whether a
 		// "1" is "binary on" or "modulated 0.4% duty"; once any coil reports a value above
 		// 1 the game is modulating, and every coil value is then normalized by 255.
 		private volatile bool _solenoidsModulated;
-		private readonly Dictionary<int, float> _sharedLampStates = new();
-		private readonly Dictionary<int, float> _sharedGiStates = new();
-		private readonly Dictionary<int, float> _lastAppliedLampStates = new();
-		private readonly Dictionary<int, float> _lastAppliedGiStates = new();
+		private readonly PinMameAppliedValueTable _lastAppliedLamps = new(PinMameSharedOutputState.LampTableSize);
+		private readonly PinMameAppliedValueTable _lastAppliedGis = new(PinMameSharedOutputState.GiTableSize);
+		private long _lastAppliedPublishSequence;
+		private int _appliedStatesResetPending;
 		private bool _sharedLampPlaybackActive;
 
 		// Native outputs for plugins: every lamp, GI string, solenoid and mech by PinMAME number, mapped or not.
@@ -540,7 +627,7 @@ namespace VisualPinball.Engine.PinMAME
 		private readonly ConcurrentQueue<(int id, int value)> _nativeSolenoids = new ConcurrentQueue<(int, int)>();
 		private readonly ConcurrentQueue<(int id, int position)> _nativeMechs = new ConcurrentQueue<(int, int)>();
 		private readonly Dictionary<string, (string layout, string hardware)> _segmentLayouts = new Dictionary<string, (string, string)>();
-		private readonly Queue<float[]> _audioQueue = new();
+		private readonly PinMameAudioRingBuffer _audioRing = new();
 		private float _outputGain = 1f, _queuedGain = 1f;
 		/// <summary>User output gain, applied after raw PCM publication without changing ROM or device settings.</summary>
 		public float OutputGain {
@@ -641,16 +728,7 @@ namespace VisualPinball.Engine.PinMAME
 		private bool _audioPlaybackWasReplaced; // Producer thread only.
 		private readonly HashSet<string> _loggedUnresolvedMappingIds = new(StringComparer.Ordinal);
 
-		private int _audioFilterChannels;
 		private PinMameAudioInfo _audioInfo;
-		private float[] _lastAudioFrame = {};
-		private int _lastAudioFrameOffset;
-		private const int _maximalQueueSize = 10;
-
-		private double _audioInputStart;
-		private double _audioOutputStart;
-		private int _audioNumSamplesInput;
-		private int _audioNumSamplesOutput;
 
 		public bool _solenoidsEnabled;
 		public long _solenoidDelayStart;
@@ -710,6 +788,7 @@ namespace VisualPinball.Engine.PinMAME
 
 		private void Awake()
 		{
+			EnsureDispatchQueues();
 			// SimulationThreadComponent reads RequestedSwitches from Start(). Build these caches in Awake so
 			// their availability does not depend on Unity's undefined ordering between component Start calls.
 			UpdateCaches(true);
@@ -719,8 +798,57 @@ namespace VisualPinball.Engine.PinMAME
 
 		private void Start()
 		{
-			_lastAudioFrame = Array.Empty<float>();
-			_lastAudioFrameOffset = 0;
+			EnsureDispatchQueues();
+			EnsureDrainCallbacks();
+		}
+
+		private void EnsureDispatchQueues()
+		{
+			if (Volatile.Read(ref _displayDispatchQueue) == null) {
+				Interlocked.CompareExchange(ref _displayDispatchQueue,
+					new PinMameDisplayDispatchQueue<DisplayFrameFormat, DisplayFrameData>(
+						DisplayFrameFactory,
+						PinMameDisplayDispatchQueue<DisplayFrameFormat, DisplayFrameData>.DefaultPendingCapacity,
+						_dispatchSequence),
+					null);
+			}
+			if (Volatile.Read(ref _coilDispatchQueue) == null) {
+				Interlocked.CompareExchange(ref _coilDispatchQueue,
+					new PinMameCoilDispatchQueue(PinMameCoilDispatchQueue.DefaultCapacity, _dispatchSequence),
+					null);
+			}
+		}
+
+		private PinMameDisplayDispatchQueue<DisplayFrameFormat, DisplayFrameData> DisplayDispatchQueue
+		{
+			get {
+				var queue = Volatile.Read(ref _displayDispatchQueue);
+				if (queue != null) {
+					return queue;
+				}
+				EnsureDispatchQueues();
+				return Volatile.Read(ref _displayDispatchQueue);
+			}
+		}
+
+		private PinMameCoilDispatchQueue CoilDispatchQueue
+		{
+			get {
+				var queue = Volatile.Read(ref _coilDispatchQueue);
+				if (queue != null) {
+					return queue;
+				}
+				EnsureDispatchQueues();
+				return Volatile.Read(ref _coilDispatchQueue);
+			}
+		}
+
+		private void EnsureDrainCallbacks()
+		{
+			_onDisplayConfigDrained ??= DispatchDisplayConfig;
+			_onDisplayFrameDrained ??= DispatchDisplayFrame;
+			_onCoilDrained ??= DispatchCoil;
+			_onDispatchError ??= LogMainThreadDispatchException;
 		}
 
 		#if UNITY_EDITOR
@@ -743,6 +871,7 @@ namespace VisualPinball.Engine.PinMAME
 
 			// Run what the callbacks queued even when the game isn't running (anymore): a ROM
 			// that stops before it starts queues its failure for the diagnostics.
+			EnsureDrainCallbacks();
 			_pendingDispatchCallbacks.Clear();
 
 			lock (_dispatchQueue) {
@@ -756,9 +885,11 @@ namespace VisualPinball.Engine.PinMAME
 					callback.Invoke();
 				}
 				catch (Exception e) {
-					Logger.Error(e, "[PinMAME] Exception while processing main-thread dispatch callback.");
+					LogMainThreadDispatchException(e);
 				}
 			}
+
+			DrainSequencedDisplayAndCoilQueues();
 
 			if (!_isRunning) {
 				return;
@@ -766,31 +897,35 @@ namespace VisualPinball.Engine.PinMAME
 
 			// lamps and gi, read here unless the real-time poll owns the reads
 			RealtimeOutputs.ReadOnMainThread(_changedLamps, _changedGIs);
-			foreach (var changedLamp in _changedLamps) {
-				lock (_outputStateLock) {
-					_sharedLampStates[changedLamp.Id] = changedLamp.Value;
-				}
-				if (!_sharedLampPlaybackActive && _pinMameIdToLampIdMapping.TryGetValue(changedLamp.Id, out var vpeLampIds)) {
-					foreach (var vpeLampId in vpeLampIds) {
-						LogChangedLampSample("lamp", changedLamp.Id, vpeLampId, changedLamp.Value, LampSource.Lamp);
-						OnLampChanged?.Invoke(this, new LampEventArgs(vpeLampId, changedLamp.Value));
+			_sharedOutputs.SetLampsAndGis(_changedLamps, _changedGIs);
+			var sharedLampPlaybackActive = Volatile.Read(ref _sharedLampPlaybackActive);
+			for (var i = 0; i < _changedLamps.Count; i++) {
+				var changedLamp = _changedLamps[i];
+				if (_lampMappings.TryGetMappings(changedLamp.Id, out var vpeLampIds)) {
+					if (!sharedLampPlaybackActive) {
+						for (var j = 0; j < vpeLampIds.Length; j++) {
+							var vpeLampId = vpeLampIds[j];
+							LogChangedLampSample("lamp", changedLamp.Id, vpeLampId, changedLamp.Value, LampSource.Lamp);
+							OnLampChanged?.Invoke(this, new LampEventArgs(vpeLampId, changedLamp.Value));
+						}
 					}
-				} else if (!_pinMameIdToLampIdMapping.ContainsKey(changedLamp.Id)) {
+				} else {
 					LogUnmappedLampSample("lamp", changedLamp.Id, changedLamp.Value, LampSource.Lamp);
 				}
 			}
 
 			// gi
-			foreach (var changedGi in _changedGIs) {
-				lock (_outputStateLock) {
-					_sharedGiStates[changedGi.Id] = changedGi.Value;
-				}
-				if (!_sharedLampPlaybackActive && _pinMameIdToGiIdMapping.TryGetValue(changedGi.Id, out var vpeGiIds)) {
-					foreach (var vpeLampId in vpeGiIds) {
-						LogChangedLampSample("gi", changedGi.Id, vpeLampId, changedGi.Value, LampSource.GI);
-						OnLampChanged?.Invoke(this, new LampEventArgs(vpeLampId, changedGi.Value, LampSource.GI));
+			for (var i = 0; i < _changedGIs.Count; i++) {
+				var changedGi = _changedGIs[i];
+				if (_giMappings.TryGetMappings(changedGi.Id, out var vpeGiIds)) {
+					if (!sharedLampPlaybackActive) {
+						for (var j = 0; j < vpeGiIds.Length; j++) {
+							var vpeLampId = vpeGiIds[j];
+							LogChangedLampSample("gi", changedGi.Id, vpeLampId, changedGi.Value, LampSource.GI);
+							OnLampChanged?.Invoke(this, new LampEventArgs(vpeLampId, changedGi.Value, LampSource.GI));
+						}
 					}
-				} else if (!_pinMameIdToGiIdMapping.ContainsKey(changedGi.Id)) {
+				} else {
 					LogUnmappedLampSample("gi", changedGi.Id, changedGi.Value, LampSource.GI);
 				}
 			}
@@ -849,55 +984,62 @@ namespace VisualPinball.Engine.PinMAME
 				kind, pinMameId, source, value);
 		}
 
-		private int CopyCoilStates(ref SimulationState.Snapshot snapshot)
+		private static void LogMainThreadDispatchException(Exception e)
 		{
-			var index = 0;
-			foreach (var entry in _sharedCoilStates) {
-				if (index >= snapshot.CoilStates.Length) {
-					break;
-				}
-
-				snapshot.CoilStates[index++] = new SimulationState.CoilState {
-					Id = entry.Key,
-					IsActive = entry.Value ? (byte)1 : (byte)0,
-				};
-			}
-
-			return index;
+			Logger.Error(e, "[PinMAME] Exception while processing main-thread dispatch callback.");
 		}
 
-		private int CopyLampStates(ref SimulationState.Snapshot snapshot)
+		private void DispatchDisplayConfig(PinMameDisplayConfigEvent config)
 		{
-			var index = 0;
-			foreach (var entry in _sharedLampStates) {
-				if (index >= snapshot.LampStates.Length) {
-					break;
-				}
-
-				snapshot.LampStates[index++] = new SimulationState.LampState {
-					Id = entry.Key,
-					Value = entry.Value,
-				};
+			if (config.IsDmd) {
+				OnDisplaysRequested?.Invoke(this, new RequestedDisplays(
+					new DisplayConfig(config.DisplayId, config.Width, config.Height, false, Tint, UnlitTint)));
+			} else {
+				OnDisplaysRequested?.Invoke(this, new RequestedDisplays(
+					new DisplayConfig(config.DisplayId, config.Width, config.Height)));
 			}
-
-			return index;
 		}
 
-		private int CopyGiStates(ref SimulationState.Snapshot snapshot)
+		private void DispatchDisplayFrame(DisplayFrameData frame)
 		{
-			var index = 0;
-			foreach (var entry in _sharedGiStates) {
-				if (index >= snapshot.GIStates.Length) {
-					break;
-				}
+			OnDisplayUpdateFrame?.Invoke(this, frame);
+		}
 
-				snapshot.GIStates[index++] = new SimulationState.GIState {
-					Id = entry.Key,
-					Value = entry.Value,
-				};
+		private void DrainSequencedDisplayAndCoilQueues()
+		{
+			PinMameSequencedDispatcher.Drain(
+				_dispatchSequence,
+				Volatile.Read(ref _displayDispatchQueue),
+				Volatile.Read(ref _coilDispatchQueue),
+				_onDisplayConfigDrained,
+				_onDisplayFrameDrained,
+				_onCoilDrained,
+				_onDispatchError);
+		}
+
+		private void DispatchCoil(PendingCoilDispatch coil)
+		{
+			var handler = OnCoilChanged;
+			if (handler == null || coil.CoilIds == null) {
+				return;
 			}
+			for (var i = 0; i < coil.CoilIds.Length; i++) {
+				try {
+					handler.Invoke(this, new CoilEventArgs(coil.CoilIds[i], coil.Intensity));
+				} catch (Exception e) {
+					LogMainThreadDispatchException(e);
+				}
+			}
+		}
 
-			return index;
+		private string GetDisplayId(bool isDmd, int index)
+		{
+			var cache = isDmd ? _dmdDisplayIdCache : _segDisplayIdCache;
+			var prefix = isDmd ? DmdPrefix : SegDispPrefix;
+			if ((uint)index < (uint)cache.Length) {
+				return cache[index] ??= $"{prefix}{index}";
+			}
+			return $"{prefix}{index}";
 		}
 
 		private void OnDestroy()
@@ -926,16 +1068,14 @@ namespace VisualPinball.Engine.PinMAME
 				_pinMame.OnSoundCommand -= OnSoundCommand;
 				_pinMame.IsKeyPressed -= IsKeyPressed;
 			}
-			_frameBuffer.Clear();
-			lock (_outputStateLock) {
-				_sharedCoilStates.Clear();
-				_solenoidsModulated = false;
-				_sharedLampStates.Clear();
-				_sharedGiStates.Clear();
-			}
-			_lastAppliedLampStates.Clear();
-			_lastAppliedGiStates.Clear();
-			_sharedLampPlaybackActive = false;
+			Volatile.Read(ref _displayDispatchQueue)?.Clear();
+			Volatile.Read(ref _coilDispatchQueue)?.Clear();
+			_audioRing.Reset();
+			_sharedOutputs.Clear();
+			_solenoidsModulated = false;
+			Interlocked.Exchange(ref _appliedStatesResetPending, 0);
+			ResetAppliedStatesOnMainThread();
+			Volatile.Write(ref _sharedLampPlaybackActive, false);
 		}
 
 		private void OnDisable()
@@ -1272,6 +1412,7 @@ namespace VisualPinball.Engine.PinMAME
 
 				_player = player;
 				_solenoidsEnabled = SolenoidDelay == 0;
+				_sharedOutputs.InvalidateSnapshotCache();
 
 				try {
 					_awaitingGameStart = true;
@@ -1484,15 +1625,11 @@ namespace VisualPinball.Engine.PinMAME
 					Interlocked.Exchange(ref _simulationCoilDispatchQueueSize, 0);
 				}
 			}
-			lock (_outputStateLock) {
-				_sharedCoilStates.Clear();
-				_solenoidsModulated = false;
-				_sharedLampStates.Clear();
-				_sharedGiStates.Clear();
-			}
-			_lastAppliedLampStates.Clear();
-			_lastAppliedGiStates.Clear();
-			_sharedLampPlaybackActive = false;
+			_audioRing.Reset();
+			_sharedOutputs.Clear();
+			_solenoidsModulated = false;
+			Interlocked.Exchange(ref _appliedStatesResetPending, 1);
+			Volatile.Write(ref _sharedLampPlaybackActive, false);
 		}
 
 		private void UpdateCaches(bool runtime)
@@ -1516,6 +1653,9 @@ namespace VisualPinball.Engine.PinMAME
 
 			var mappingConfig = GetComponentInParent<TableComponent>()?.MappingConfig;
 			if (mappingConfig == null) {
+				_coilMappings.Rebuild(_pinMameIdToCoilIdMapping);
+				_lampMappings.Rebuild(_pinMameIdToLampIdMapping);
+				_giMappings.Rebuild(_pinMameIdToGiIdMapping);
 				_runtimeCachesBuilt = runtime;
 				return;
 			}
@@ -1589,6 +1729,10 @@ namespace VisualPinball.Engine.PinMAME
 			CollapseNumericSpellings(_pinMameIdToCoilIdMapping);
 			CollapseNumericSpellings(_pinMameIdToLampIdMapping);
 			CollapseNumericSpellings(_pinMameIdToGiIdMapping);
+
+			_coilMappings.Rebuild(_pinMameIdToCoilIdMapping);
+			_lampMappings.Rebuild(_pinMameIdToLampIdMapping);
+			_giMappings.Rebuild(_pinMameIdToGiIdMapping);
 
 			_requestedSwitches = requestedSwitches.GroupBy(item => item.Id, StringComparer.Ordinal).Select(group => group.Last()).ToArray();
 			_requestedCoils = requestedCoils.GroupBy(item => item.Id, StringComparer.Ordinal).Select(group => group.Last()).ToArray();
@@ -1694,28 +1838,26 @@ namespace VisualPinball.Engine.PinMAME
 		private void HandleDisplayRequested(int index, PinMameDisplayLayout displayLayout)
 		{
 			if (displayLayout.IsDmd) {
-				EnqueueMainThreadDispatch(() =>
-					OnDisplaysRequested?.Invoke(this, new RequestedDisplays(
-						new DisplayConfig($"{DmdPrefix}{index}", displayLayout.Width, displayLayout.Height, false, Tint, UnlitTint))));
-
-				lock (_displayStateLock) {
-					_frameBuffer[index] = new byte[displayLayout.Width * displayLayout.Height];
+				var displayId = GetDisplayId(true, index);
+				var byteLength = displayLayout.Width * displayLayout.Height;
+				if (byteLength <= 0) {
+					return;
 				}
+				DisplayDispatchQueue.Configure(index, displayId, isDmd: true, displayLayout.Width, displayLayout.Height, byteLength);
 
 			} else {
+				var displayId = GetDisplayId(false, index);
+				var byteLength = displayLayout.Length * 2;
+				if (byteLength <= 0) {
+					return;
+				}
 				lock (_segmentLayouts) {
 					// Gottlieb System 80 glass displays are upright; the technology is left to the consumer.
 					var hardware = new PinMameOutputModel((ulong)PinMame.PinMame.CurrentHardwareGen).UprightSegments ? "gottlieb" : string.Empty;
-					_segmentLayouts[$"{SegDispPrefix}{index}"] = (SegmentLayout(displayLayout.Type), hardware);
+					_segmentLayouts[displayId] = (SegmentLayout(displayLayout.Type), hardware);
 				}
-				EnqueueMainThreadDispatch(() =>
-					OnDisplaysRequested?.Invoke(this, new RequestedDisplays(
-						new DisplayConfig($"{SegDispPrefix}{index}", displayLayout.Length, 1))));
-
-				lock (_displayStateLock) {
-					_frameBuffer[index] = new byte[displayLayout.Length * 2];
-				}
-				Logger.Info($"[PinMAME] Display {SegDispPrefix}{index} is of type {displayLayout.Type} at {displayLayout.Length} wide.");
+				DisplayDispatchQueue.Configure(index, displayId, isDmd: false, displayLayout.Length, 1, byteLength);
+				Logger.Info($"[PinMAME] Display {displayId} is of type {displayLayout.Type} at {displayLayout.Length} wide.");
 			}
 		}
 
@@ -1741,25 +1883,16 @@ namespace VisualPinball.Engine.PinMAME
 				return;
 			}
 
-			byte[] frameBuffer;
-			lock (_displayStateLock) {
-				if (!_frameBuffer.TryGetValue(index, out frameBuffer)) {
-					if (DroppedFrameThrottle.ShouldLog(out var suppressed)) {
-						Logger.Warn("[PinMAME] Dropping DMD frame of unknown display {Index} ({Width}x{Height}, {Suppressed} similar suppressed).", index, displayLayout.Width, displayLayout.Height, suppressed);
-					}
-					return;
-				}
-			}
-
-			// Snapshot into a fresh array: the native PinMAME thread can fire UpdateDmd again before
-			// the queued dispatch runs on the main thread, so the frame handed to subscribers must not
-			// be the reused _frameBuffer (otherwise it can be overwritten / torn mid-read).
-			var frame = new byte[frameBuffer.Length];
-			Marshal.Copy(framePtr, frame, 0, frame.Length);
-
 			// Preserve the encoding at capture time: another consumer can change the provider mode before dispatch.
-			EnqueueMainThreadDispatch(() => OnDisplayUpdateFrame?.Invoke(this,
-				new DisplayFrameData($"{DmdPrefix}{index}", format, frame)));
+			// Pooled DisplayFrameData buffers are owned by DisplayDispatchQueue and valid only during OnDisplayUpdateFrame.
+			var copyLength = displayLayout.Width * displayLayout.Height;
+			if (!DisplayDispatchQueue.TryEnqueueFrame(index, format, (int)format, framePtr, copyLength, out var droppedOldest)) {
+				if (DroppedFrameThrottle.ShouldLog(out var suppressed)) {
+					Logger.Warn("[PinMAME] Dropping DMD frame of unknown display {Index} ({Width}x{Height}, {Suppressed} similar suppressed).", index, displayLayout.Width, displayLayout.Height, suppressed);
+				}
+			} else if (droppedOldest && DroppedFrameThrottle.ShouldLog(out var suppressed)) {
+				Logger.Warn("[PinMAME] Display {Index} frame queue fell behind, dropped oldest queued DMD frame ({Suppressed} similar suppressed).", index, suppressed);
+			}
 		}
 
 		private void UpdateSegDisp(int index, PinMameDisplayLayout displayLayout, IntPtr framePtr)
@@ -1771,23 +1904,15 @@ namespace VisualPinball.Engine.PinMAME
 				return;
 			}
 
-			byte[] frameBuffer;
-			lock (_displayStateLock) {
-				if (!_frameBuffer.TryGetValue(index, out frameBuffer)) {
-					if (DroppedFrameThrottle.ShouldLog(out var suppressed)) {
-						Logger.Warn("[PinMAME] Dropping segment display frame of unknown display {Index} (type {Type}, {Suppressed} similar suppressed).", index, displayLayout.Type, suppressed);
-					}
-					return;
+			var format = GetDisplayFrameFormat(displayLayout);
+			var copyLength = displayLayout.Length * 2;
+			if (!DisplayDispatchQueue.TryEnqueueFrame(index, format, (int)format, framePtr, copyLength, out var droppedOldest)) {
+				if (DroppedFrameThrottle.ShouldLog(out var suppressed)) {
+					Logger.Warn("[PinMAME] Dropping segment display frame of unknown display {Index} (type {Type}, {Suppressed} similar suppressed).", index, displayLayout.Type, suppressed);
 				}
+			} else if (droppedOldest && DroppedFrameThrottle.ShouldLog(out var suppressed)) {
+				Logger.Warn("[PinMAME] Display {Index} frame queue fell behind, dropped oldest queued segment frame ({Suppressed} similar suppressed).", index, suppressed);
 			}
-
-			// Snapshot into a fresh array (see UpdateDmd) so a follow-up native callback can't
-			// overwrite a frame already queued for the main thread.
-			var frame = new byte[frameBuffer.Length];
-			Marshal.Copy(framePtr, frame, 0, displayLayout.Length * 2);
-
-			EnqueueMainThreadDispatch(() => OnDisplayUpdateFrame?.Invoke(this,
-				new DisplayFrameData($"{SegDispPrefix}{index}", GetDisplayFrameFormat(displayLayout), frame)));
 		}
 
 		public static DisplayFrameFormat GetDisplayFrameFormat(PinMameDisplayLayout layout)
@@ -1915,13 +2040,14 @@ namespace VisualPinball.Engine.PinMAME
 
 			_audioInfo = audioInfo;
 			_queuedGain = RomGain; // A saved mute applies to the first produced frame, including boot audio.
+			_audioRing.ConfigureProducer(audioInfo.Channels, audioInfo.SampleRate, audioInfo.SamplesPerFrame);
 			return _audioInfo.SamplesPerFrame;
 		}
 
 		private int HandleAudioUpdated(IntPtr framePtr, int frameSize)
 		{
 			bool playbackReplaced = _pluginAudio.PlaybackReplaced;
-			if (_pluginAudio.HasSubscribers && framePtr != IntPtr.Zero && frameSize > 0) {
+			if (_pluginAudio.HasSubscribers && framePtr != IntPtr.Zero && frameSize > 0 && _audioInfo.Channels > 0) {
 				int length = checked(frameSize * _audioInfo.Channels * sizeof(float));
 				if (_pluginAudioBuffer.Length < length) _pluginAudioBuffer = new byte[length];
 				Marshal.Copy(framePtr, _pluginAudioBuffer, 0, length);
@@ -1933,59 +2059,21 @@ namespace VisualPinball.Engine.PinMAME
 			// otherwise a saved/live mute can briefly ramp down from a stale audible level.
 			if (playbackReplaced || returningToLocalPlayback) _queuedGain = RomGain;
 			if (playbackReplaced || DisableAudio) return _audioInfo.SamplesPerFrame;
-			if (_audioFilterChannels == 0) {
+			if (framePtr == IntPtr.Zero || frameSize <= 0 || _audioInfo.Channels <= 0) {
+				return _audioInfo.SamplesPerFrame;
+			}
+			if (_audioRing.ConsumerChannels == 0) {
 				// don't know how many channels yet
 				return _audioInfo.SamplesPerFrame;
 			}
 
-			_audioNumSamplesInput += frameSize;
-			if (_audioNumSamplesInput > 100000) {
-				// var delta = AudioSettings.dspTime - _audioInputStart;
-				// var queueMs = System.Math.Round(_audioQueue.Count * (double)_audioInfo.SamplesPerFrame / _audioInfo.SampleRate * 1000);
-				// Logger.Info($"INPUT: {System.Math.Round(_audioNumSamplesInput / delta)} - {_audioQueue.Count} in queue ({queueMs}ms)");
-				_audioInputStart = AudioSettings.dspTime;
-				_audioNumSamplesInput = 0;
-			}
-
 			float targetGain = RomGain, previousGain = _queuedGain;
-			float Gain(int sample) => previousGain == targetGain ? targetGain : previousGain + (targetGain - previousGain) * ((sample + 1f) / frameSize);
-			float[] frame;
-			if (_audioFilterChannels == _audioInfo.Channels) { // n channels -> n channels
-				frame = new float[frameSize * 2];
-				unsafe {
-					var src = (float*)framePtr;
-					for (var i = 0; i < frameSize * 2; i++) {
-						frame[i] = targetGain == 1f && previousGain == 1f ? src[i] : src[i] * Gain(i / _audioInfo.Channels);
-					}
-				}
-			} else if (_audioFilterChannels > _audioInfo.Channels) { // 1 channel -> 2 channels
-				frame = new float[frameSize * 2];
-				unsafe {
-					var src = (float*)framePtr;
-					for (var i = 0; i < frameSize; i++) {
-						frame[i * 2] = targetGain == 1f && previousGain == 1f ? src[i] : src[i] * Gain(i);
-						frame[i * 2 + 1] = frame[i * 2];
-					}
-				}
-			} else { // 2 channels -> 1 channel
-				frame = new float[frameSize / 2];
-				unsafe {
-					var src = (float*)framePtr;
-					for (var i = 0; i < frameSize; i += 2) {
-						frame[i] = targetGain == 1f && previousGain == 1f ? src[i] : src[i] * Gain(i / _audioInfo.Channels);
-					}
-				}
+			int droppedFrames;
+			unsafe {
+				_audioRing.Write((float*)framePtr, frameSize, _audioInfo.Channels, _audioInfo.SampleRate, _audioInfo.SamplesPerFrame, previousGain, targetGain, out droppedFrames);
 			}
-
 			_queuedGain = targetGain;
-			var droppedFrames = 0;
-			lock (_audioQueue) {
-				if (_audioQueue.Count >= _maximalQueueSize) {
-					droppedFrames = _audioQueue.Count;
-					_audioQueue.Clear();
-				}
-				_audioQueue.Enqueue(frame);
-			}
+
 			if (droppedFrames > 0 && AudioOverflowThrottle.ShouldLog(out var suppressed)) {
 				Logger.Warn("[PinMAME] Audio output fell behind, dropped {Frames} queued audio frames ({Suppressed} similar suppressed).", droppedFrames, suppressed);
 			}
@@ -2004,66 +2092,25 @@ namespace VisualPinball.Engine.PinMAME
 		{
 			if (_pluginAudio.PlaybackReplaced) {
 				Array.Clear(data, 0, data.Length);
-				lock (_audioQueue) {
-					_audioQueue.Clear();
-				}
-				_lastAudioFrame = Array.Empty<float>();
-				_lastAudioFrameOffset = 0;
+				_audioRing.FlushConsumer();
 				return;
 			}
-			_audioNumSamplesOutput += data.Length / channels;
-			if (_audioNumSamplesOutput > 100000) {
-				//var delta = AudioSettings.dspTime - _audioOutputStart;
-				//Logger.Info($"OUTPUT: {System.Math.Round(_audioNumSamplesOutput / delta)}");
-				_audioOutputStart = AudioSettings.dspTime;
-				_audioNumSamplesOutput = 0;
+
+			if (channels <= 0 || data == null || data.Length == 0) {
+				return;
 			}
 
-			if (_audioFilterChannels == 0) {
-				_audioFilterChannels = channels;
+			if (_audioRing.SetConsumerChannels(channels)) {
 				Logger.Info("[PinMAME] Creating audio on {Channels} channels.", channels);
+				Array.Clear(data, 0, data.Length);
 				return;
 			}
 
-			if (_audioQueue.Count == 0) {
+			if (_audioRing.Read(data, channels) == 0) {
 				// runs per audio buffer; normal until the game produces sound
 				if (!DisableAudio && Logger.IsDebugEnabled && AudioUnderrunThrottle.ShouldLog(out var suppressed)) {
 					Logger.Debug("[PinMAME] Filtering audio but nothing to de-queue ({Suppressed} similar suppressed).", suppressed);
 				}
-				return;
-			}
-
-
-			const int size = sizeof(float);
-			var dataOffset = 0;
-			var lastFrameSize = _lastAudioFrame.Length - _lastAudioFrameOffset;
-			if (data.Length >= lastFrameSize) {
-				if (lastFrameSize > 0) {
-					Buffer.BlockCopy(_lastAudioFrame, _lastAudioFrameOffset * size, data, 0, lastFrameSize * size);
-					dataOffset += lastFrameSize;
-				}
-				_lastAudioFrame = Array.Empty<float>();
-				_lastAudioFrameOffset = 0;
-
-				lock (_audioQueue) {
-					while (dataOffset < data.Length && _audioQueue.Count > 0) {
-						var frame = _audioQueue.Dequeue();
-						if (frame.Length <= data.Length - dataOffset) {
-							Buffer.BlockCopy(frame, 0, data, dataOffset * size, frame.Length * size);
-							dataOffset += frame.Length;
-
-						} else {
-							Buffer.BlockCopy(frame, 0, data, dataOffset * size, (data.Length - dataOffset) * size);
-							_lastAudioFrame = frame;
-							_lastAudioFrameOffset = data.Length - dataOffset;
-							dataOffset = data.Length;
-						}
-					}
-				}
-
-			} else {
-				Buffer.BlockCopy(_lastAudioFrame, _lastAudioFrameOffset * size, data, 0, data.Length * size);
-				_lastAudioFrameOffset += data.Length;
 			}
 		}
 
@@ -2074,9 +2121,7 @@ namespace VisualPinball.Engine.PinMAME
 		public void SetCoil(string n, bool value)
 		{
 			if (int.TryParse(n, out var coilId)) {
-				lock (_outputStateLock) {
-					_sharedCoilStates[coilId] = value;
-				}
+				_sharedOutputs.SetCoil(coilId, value);
 			}
 			OnCoilChanged?.Invoke(this, new CoilEventArgs(n, value));
 		}
@@ -2141,7 +2186,7 @@ namespace VisualPinball.Engine.PinMAME
 			// and the shared snapshot stay boolean on/off
 			var intensity = _solenoidsModulated ? System.Math.Min(value, 255) / 255f : (isActive ? 1f : 0f);
 
-			if (_pinMameIdToCoilIdMapping.TryGetValue(id, out var coilIds)) {
+			if (_coilMappings.TryGetMappings(id, out var coilIds)) {
 				if (!_solenoidsEnabled) {
 					_solenoidsEnabled = TimestampUsec - _solenoidDelayStartTimestampUsec >= (long)(SolenoidDelay * 1000f);
 
@@ -2151,11 +2196,10 @@ namespace VisualPinball.Engine.PinMAME
 				}
 
 				if (_solenoidsEnabled) {
-					lock (_outputStateLock) {
-						_sharedCoilStates[id] = isActive;
-					}
+					_sharedOutputs.SetCoil(id, isActive);
 
-					foreach (var coilId in coilIds) {
+					for (var i = 0; i < coilIds.Length; i++) {
+						var coilId = coilIds[i];
 						if (Logger.IsTraceEnabled) {
 							Logger.Trace("[PinMAME] <= coil {CoilId}: {Value} | {Description}", coilId, value, _coils.TryGetValue(coilId, out var coil) ? coil.Description : string.Empty);
 						}
@@ -2178,8 +2222,17 @@ namespace VisualPinball.Engine.PinMAME
 								}
 							}
 						}
+					}
 
-						EnqueueMainThreadDispatch(() => OnCoilChanged?.Invoke(this, new CoilEventArgs(coilId, intensity)));
+					var coilQueue = CoilDispatchQueue;
+					coilQueue.Enqueue(id, coilIds, intensity, out var mainCoilQueueSize, out var droppedOldest);
+					if (!_coilQueueWarningIssued && mainCoilQueueSize >= DispatchQueueWarningThreshold) {
+						_coilQueueWarningIssued = true;
+						Logger.Warn("[PinMAME] Main-thread coil dispatch backlog reached {Count} items.", mainCoilQueueSize);
+					}
+					if (droppedOldest && !_coilQueueDropWarningIssued) {
+						_coilQueueDropWarningIssued = true;
+						Logger.Warn("[PinMAME] Main-thread coil dispatch queue exceeded {Count} items. Dropping oldest coil callbacks and reconciling latest states.", coilQueue.Capacity);
 					}
 				}
 				else {
@@ -2200,12 +2253,10 @@ namespace VisualPinball.Engine.PinMAME
 		public void SetLamp(string id, float value, bool isCoil = false, LampSource source = LampSource.Lamp)
 		{
 			if (int.TryParse(id, out var lampId)) {
-				lock (_outputStateLock) {
-					if (source == LampSource.GI) {
-						_sharedGiStates[lampId] = value;
-					} else {
-						_sharedLampStates[lampId] = value;
-					}
+				if (source == LampSource.GI) {
+					_sharedOutputs.SetGi(lampId, value);
+				} else {
+					_sharedOutputs.SetLamp(lampId, value);
 				}
 			}
 			OnLampChanged?.Invoke(this, new LampEventArgs(id, value, isCoil, source));
@@ -2813,11 +2864,7 @@ namespace VisualPinball.Engine.PinMAME
 			if (audioInfo.SampleRate > 0) {
 				writer.Add("audio", string.Format(CultureInfo.InvariantCulture, "{0} channel(s), {1} Hz, {2} samples per frame", audioInfo.Channels, audioInfo.SampleRate, audioInfo.SamplesPerFrame));
 			}
-			int displays;
-			lock (_displayStateLock) {
-				displays = _frameBuffer.Count;
-			}
-			writer.Add("displays", displays);
+			writer.Add("displays", Volatile.Read(ref _displayDispatchQueue)?.DisplayCount ?? 0);
 			writer.Add("registered-mechs", _registeredMechs.Count);
 
 			writer.AddSetting("DisableMechs", DisableMechs);

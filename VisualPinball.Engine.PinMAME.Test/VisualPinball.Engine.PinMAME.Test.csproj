@@ -3,6 +3,7 @@
     <TargetFramework>net8.0</TargetFramework>
     <IsPackable>false</IsPackable>
     <LangVersion>9.0</LangVersion>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.13.0" />
@@ -16,10 +17,14 @@
     <Compile Include="..\VisualPinball.Engine.PinMAME.Unity\Editor\PinMameGameDefinitionCatalogClient.cs" Link="PinMameGameDefinitionCatalogClient.cs" />
     <Compile Include="..\VisualPinball.Engine.PinMAME.Unity\Editor\PinMameGameDefinitionConverter.cs" Link="PinMameGameDefinitionConverter.cs" />
     <Compile Include="..\VisualPinball.Engine.PinMAME.Unity\Editor\PinMameSpatialMatcher.cs" Link="PinMameSpatialMatcher.cs" />
+    <Compile Include="..\VisualPinball.Engine.PinMAME.Unity\Runtime\PinMameAudioRingBuffer.cs" Link="PinMameAudioRingBuffer.cs" />
+    <Compile Include="..\VisualPinball.Engine.PinMAME.Unity\Runtime\PinMameCoilDispatchQueue.cs" Link="PinMameCoilDispatchQueue.cs" />
     <Compile Include="..\VisualPinball.Engine.PinMAME.Unity\Runtime\PinMameCompatibleRom.cs" Link="PinMameCompatibleRom.cs" />
+    <Compile Include="..\VisualPinball.Engine.PinMAME.Unity\Runtime\PinMameDisplayDispatchQueue.cs" Link="PinMameDisplayDispatchQueue.cs" />
     <Compile Include="..\VisualPinball.Engine.PinMAME.Unity\Runtime\PinMameLegacyAliasResolver.cs" Link="PinMameLegacyAliasResolver.cs" />
     <Compile Include="..\VisualPinball.Engine.PinMAME.Unity\Runtime\PinMameOutputModel.cs" Link="PinMameOutputModel.cs" />
     <Compile Include="..\VisualPinball.Engine.PinMAME.Unity\Runtime\PinMameRealtimeOutputs.cs" Link="PinMameRealtimeOutputs.cs" />
+    <Compile Include="..\VisualPinball.Engine.PinMAME.Unity\Runtime\PinMameSharedOutputState.cs" Link="PinMameSharedOutputState.cs" />
     <Compile Include="../VisualPinball.Engine.PinMAME.Unity/Runtime/PinMameTimeFence.cs" Link="PinMameTimeFence.cs" />
   </ItemGroup>
 </Project>
