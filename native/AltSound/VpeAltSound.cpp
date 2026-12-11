@@ -13,6 +13,9 @@
 #include "altsound.h"
 #include "altsound_processor_base.hpp"
 
+static_assert(ALTSOUND_LOG_LEVEL_ERROR < ALTSOUND_LOG_LEVEL_INFO,
+	"VpeAltSound requires libaltsound >= c555e72 (updated log level ABI, internal io_mutex locking, and AltSoundProcessBoardCommandSrc)");
+
 #include <cmath>
 #include <mutex>
 #include <string>
@@ -28,7 +31,6 @@
 
 typedef void (*VpeAltSoundCallback)(const float* samples, int frames, int sampleRate, int channels, void* userData);
 
-extern std::mutex io_mutex; // libaltsound's lock for its channel table, which its audio thread changes when samples end
 extern AltsoundProcessorBase* g_pProcessor;
 
 namespace {
@@ -117,11 +119,13 @@ VPE_ALTSOUND_API int VpeAltSoundCommand(int board, int command)
 	std::lock_guard<std::mutex> lock(gate);
 	if (!running) return 0;
 	try {
-		const bool handled = AltSoundProcessBoardCommand(static_cast<unsigned int>(board), static_cast<unsigned int>(command), 0);
+		// PinMAME's 2-field callback already emits complete commands for BY17/BY35/default boards without carrying
+		// command source; tag them ALTSOUND_CMD_SRC_DRIVER so packs omitting new_sound_commands are not byte-paired.
+		const bool handled = AltSoundProcessBoardCommandSrc(static_cast<unsigned int>(board),
+			static_cast<unsigned int>(command), ALTSOUND_CMD_SRC_DRIVER, false, 0);
 		if (!followGameVolume && g_pProcessor && AltsoundProcessorBase::getGlobalVol() != ownLevel) {
 			// a volume command: remember it, and keep the pack at its own level
 			gameVolume = AltsoundProcessorBase::getGlobalVol();
-			std::lock_guard<std::mutex> streams(io_mutex);
 			g_pProcessor->setGlobalVol(ownLevel);
 		}
 		return handled ? 1 : 0;
@@ -136,7 +140,6 @@ VPE_ALTSOUND_API void VpeAltSoundFollowGameVolume(int follow)
 {
 	std::lock_guard<std::mutex> lock(gate);
 	if (!running || !g_pProcessor || followGameVolume == (follow != 0)) return;
-	std::lock_guard<std::mutex> streams(io_mutex); // setGlobalVol walks the channel table
 	try {
 		if (follow) g_pProcessor->setGlobalVol(gameVolume);
 		else {
@@ -151,8 +154,6 @@ VPE_ALTSOUND_API void VpeAltSoundPause(int paused)
 {
 	std::lock_guard<std::mutex> lock(gate);
 	if (!running) return;
-	// AltSoundPause walks the channel table without libaltsound's own lock, which commands and ending samples take
-	std::lock_guard<std::mutex> streams(io_mutex);
 	try { AltSoundPause(paused != 0); } catch (...) {}
 }
 

@@ -2,11 +2,12 @@
 # plugin. libaltsound's own API takes std::string, which can't be called from C#, so its sources are compiled into this
 # library together with a small C shim. Only miniaudio's null backend is used: the mixed audio goes to the host through a
 # callback, not to a device. patches/fixes.patch goes on top of the pinned sources until upstream has it: it makes
-# AltSoundInit fail when the processor couldn't load the samples, and lets a stream silenced by a zero game volume come back.
+# AltSoundInit fail when the processor couldn't load the samples.
 #
 #   cmake -S native/AltSound -B build/altsound -A x64
 #   cmake --build build/altsound --config Release
 #
+# Use a fresh build directory when changing the pinned commit (UPDATE_DISCONNECTED won't fetch a new commit, and a cached checkout can retain the previous patch).
 # Pass -DLIBALTSOUND_DIR=<path> to build from a local checkout instead of the pinned commit (the patch is not applied then).
 cmake_minimum_required(VERSION 3.25)
 project(VpeAltSound C CXX)
@@ -25,7 +26,7 @@ else()
 	include(FetchContent)
 	FetchContent_Declare(altsound
 		GIT_REPOSITORY https://github.com/vpinball/libaltsound.git
-		GIT_TAG 62914678c532ff06a245e9360fce6d5d28804eee # 0.6.5
+		GIT_TAG ce69a7c370660a0b49bb2857f23142684f3980bc # 0.6.8+
 		PATCH_COMMAND git apply --whitespace=nowarn "${CMAKE_CURRENT_SOURCE_DIR}/patches/fixes.patch"
 		UPDATE_DISCONNECTED ON)
 	FetchContent_GetProperties(altsound)

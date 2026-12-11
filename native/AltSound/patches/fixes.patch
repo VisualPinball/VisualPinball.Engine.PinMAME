@@ -1,8 +1,8 @@
 diff --git a/src/altsound.cpp b/src/altsound.cpp
-index 4683db5..5a4063d 100644
+index b10f0b6..37aa7dd 100644
 --- a/src/altsound.cpp
 +++ b/src/altsound.cpp
-@@ -450,6 +450,12 @@ ALTSOUNDAPI bool AltSoundInit(const string& pinmamePath, const string& gameName,
+@@ -472,6 +472,12 @@ ALTSOUNDAPI bool AltSoundInit(const string& pinmamePath, const string& gameName,
  
  	// perform processor initialization (load samples, etc)
  	g_pProcessor->init();
@@ -15,22 +15,8 @@ index 4683db5..5a4063d 100644
  
  	g_cmdData.cmd_counter = 0;
  	g_cmdData.stored_command = -1;
-diff --git a/src/altsound_processor.cpp b/src/altsound_processor.cpp
-index 6db3a9c..d4abcee 100644
---- a/src/altsound_processor.cpp
-+++ b/src/altsound_processor.cpp
-@@ -273,7 +273,8 @@ void AltsoundProcessorBase::setGlobalVol(const float vol_in)
- 	for (size_t index = 0; index < channel_stream.size(); ++index) {
- 		const auto stream = channel_stream[index];
- 		if (stream) {
--			vol[index] = getStreamVolume(stream->hstream);
-+			// a stream silenced by a zero volume has no level left to scale back up from: start over from its own gain
-+			vol[index] = global_vol * master_vol > 0.0f ? getStreamVolume(stream->hstream) : stream->gain;
- 		}
- 	}
- 
 diff --git a/src/altsound_processor.hpp b/src/altsound_processor.hpp
-index db9eccf..81c0b50 100644
+index 748fcfa..1cbca5c 100644
 --- a/src/altsound_processor.hpp
 +++ b/src/altsound_processor.hpp
 @@ -50,6 +50,9 @@ public:
@@ -40,14 +26,14 @@ index db9eccf..81c0b50 100644
 +	// whether init() loaded the samples
 +	bool isInitialized() const override { return is_initialized; }
 +
- 	// miniaudio SYNCPROC callback when jingle samples end
- 	static void ALTSOUNDCALLBACK jingle_callback(unsigned int handle, unsigned int channel, unsigned int data, void *user);
+ 	// called from the audio thread for every mixed buffer: ends expired DUCK_HOLDs
+ 	void tick() override;
  
 diff --git a/src/altsound_processor_base.hpp b/src/altsound_processor_base.hpp
-index e9c5c63..f689011 100644
+index c0a570b..58eb5c9 100644
 --- a/src/altsound_processor_base.hpp
 +++ b/src/altsound_processor_base.hpp
-@@ -63,6 +63,9 @@ public:
+@@ -70,6 +70,9 @@ public:
  	// initialize processing state
  	virtual void init();
  

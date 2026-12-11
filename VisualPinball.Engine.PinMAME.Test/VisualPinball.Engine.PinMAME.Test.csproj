@@ -5,11 +5,11 @@
     <LangVersion>9.0</LangVersion>
   </PropertyGroup>
   <ItemGroup>
-    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.12.0" />
-    <PackageReference Include="Newtonsoft.Json" Version="13.0.3" />
-    <PackageReference Include="NUnit" Version="4.3.2" />
-    <PackageReference Include="NUnit3TestAdapter" Version="4.6.0" />
-    <PackageReference Include="VisualPinball.Engine" Version="0.0.1-preview.105" />
+    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.13.0" />
+    <PackageReference Include="Newtonsoft.Json" Version="13.0.4" />
+    <PackageReference Include="NUnit" Version="4.4.0" />
+    <PackageReference Include="NUnit3TestAdapter" Version="6.4.0" />
+    <PackageReference Include="VisualPinball.Engine" Version="0.0.1-preview.130" />
   </ItemGroup>
   <ItemGroup>
     <Compile Include="..\VisualPinball.Engine.PinMAME.Unity\Editor\PinMameGameDefinition.cs" Link="PinMameGameDefinition.cs" />
