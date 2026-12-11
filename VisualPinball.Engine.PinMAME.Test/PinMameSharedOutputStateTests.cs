@@ -350,9 +350,13 @@ namespace VisualPinball.Engine.PinMAME.Test
 				}
 			});
 
-			Assert.That(Task.WaitAll(new[] { coilWriter, lampWriter }, TimeSpan.FromSeconds(10)), Is.True);
-			Volatile.Write(ref writerDone, 1);
-			Assert.That(simTask.Wait(TimeSpan.FromSeconds(10)), Is.True);
+			try {
+				Assert.That(Task.WaitAll(new[] { coilWriter, lampWriter }, TimeSpan.FromSeconds(10)), Is.True);
+			} finally {
+				Volatile.Write(ref writerDone, 1);
+				simTask.Wait(TimeSpan.FromSeconds(10));
+			}
+			Assert.That(simTask.IsCompletedSuccessfully, Is.True);
 
 			// Final rotation after writers finish: every slot must observe the exact final values.
 			foreach (var slot in slots) {

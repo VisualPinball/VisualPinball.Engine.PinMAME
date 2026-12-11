@@ -292,23 +292,33 @@ namespace VisualPinball.Engine.PinMAME.Test
 
 			var src = new float[16 * 2];
 			var dst = new float[16 * 2];
+			var halfDst = new float[8 * 2];
 
-			// Warm up full stall + recovery + flush cycles.
+			// Warm up full stall + partial-tail + flush + recovery cycles.
 			for (var cycle = 0; cycle < 5; cycle++) {
 				for (var i = 0; i < 30; i++) {
 					ring.Write(src, 16, 2, 48000, 16, 1f, 1f, out _);
 				}
-				ring.Read(dst, 2);
+				ring.Read(halfDst, 2);
+				for (var i = 0; i < 30; i++) {
+					ring.Write(src, 16, 2, 48000, 16, 1f, 1f, out _);
+				}
 				ring.FlushConsumer();
-			}
-
-			var before = GC.GetAllocatedBytesForCurrentThread();
-			for (var cycle = 0; cycle < 100; cycle++) {
-				// Pattern A: physical stall + partial read + second stall + flush (recycles 2 slots in one call).
 				for (var i = 0; i < 30; i++) {
 					ring.Write(src, 16, 2, 48000, 16, 1f, 1f, out _);
 				}
 				ring.Read(dst, 2);
+				ring.Read(dst, 2);
+			}
+
+			var before = GC.GetAllocatedBytesForCurrentThread();
+			for (var cycle = 0; cycle < 100; cycle++) {
+				// Pattern A: physical stall + partial read (leaves ConsumerOverflowTail populated) +
+				// second stall (populates PendingOverflowSlot) + flush (recycles BOTH slots in one call).
+				for (var i = 0; i < 30; i++) {
+					ring.Write(src, 16, 2, 48000, 16, 1f, 1f, out _);
+				}
+				ring.Read(halfDst, 2);
 				for (var i = 0; i < 30; i++) {
 					ring.Write(src, 16, 2, 48000, 16, 1f, 1f, out _);
 				}
@@ -324,6 +334,112 @@ namespace VisualPinball.Engine.PinMAME.Test
 			var after = GC.GetAllocatedBytesForCurrentThread();
 
 			Assert.That(after - before, Is.EqualTo(0));
+		}
+
+		[Test]
+		public void VariableFrameSizesJumpDirectlyToReplacementWithoutPlayingUnstartedStaleBlock()
+		{
+			var ring = new PinMameAudioRingBuffer(maxQueuedFrames: 2);
+			ring.SetConsumerChannels(1);
+			ring.ConfigureProducer(inputChannels: 1, sampleRate: 48000, samplesPerFrame: 4);
+
+			// Alternate variable frame sizes (4 then 5) so ReadPos lands on a true block boundary (9)
+			// that is NOT a multiple of nominal FrameUnitSamples (4).
+			ring.Write(new[] { 1f, 1f, 1f, 1f }, 4, 1, 48000, 4, 1f, 1f, out _);
+			ring.Write(new[] { 2f, 2f, 2f, 2f, 2f }, 5, 1, 48000, 4, 1f, 1f, out _);
+
+			var consumed = new float[9];
+			Assert.That(ring.Read(consumed, 1), Is.EqualTo(9));
+			Assert.That(consumed, Is.EqualTo(new[] { 1f, 1f, 1f, 1f, 2f, 2f, 2f, 2f, 2f }));
+
+			// Push blocks 3 (4), 4 (5), 5 (4): block 5 triggers logical overflow (effectiveBuffered = 9 >= 8).
+			ring.Write(new[] { 3f, 3f, 3f, 3f }, 4, 1, 48000, 4, 1f, 1f, out _);
+			ring.Write(new[] { 4f, 4f, 4f, 4f, 4f }, 5, 1, 48000, 4, 1f, 1f, out _);
+			ring.Write(new[] { 5f, 5f, 5f, 5f }, 4, 1, 48000, 4, 1f, 1f, out var dropped);
+			Assert.That(dropped, Is.GreaterThan(0));
+
+			// Consumer is at the exact start of discarded block 3 (readPos = 9, 9 % 4 == 1).
+			// It must jump directly to block 5 without playing any samples of unstarted block 3.
+			var dst = new float[4];
+			Assert.That(ring.Read(dst, 1), Is.EqualTo(4));
+			Assert.That(dst, Is.EqualTo(new[] { 5f, 5f, 5f, 5f }));
+		}
+
+		[Test]
+		public void VariableFrameSizesPreservePartiallyReadBlockTailAndSkipUnstartedStaleBlocks()
+		{
+			var ring = new PinMameAudioRingBuffer(maxQueuedFrames: 2);
+			ring.SetConsumerChannels(1);
+			ring.ConfigureProducer(inputChannels: 1, sampleRate: 48000, samplesPerFrame: 4);
+
+			// Nominal frame size is 4, followed by a 5-sample block.
+			ring.Write(new[] { 1f, 1f, 1f, 1f }, 4, 1, 48000, 4, 1f, 1f, out _);
+			ring.Write(new[] { 2f, 2f, 2f, 2f, 2f }, 5, 1, 48000, 4, 1f, 1f, out _);
+
+			// Read 1 sample of the 4-sample block, leaving a 3-sample partial tail.
+			var first = new float[1];
+			Assert.That(ring.Read(first, 1), Is.EqualTo(1));
+			Assert.That(first, Is.EqualTo(new[] { 1f }));
+
+			// Trigger logical overflow with replacement block 3 (4 samples): effectiveBuffered = 8 >= 8.
+			ring.Write(new[] { 3f, 3f, 3f, 3f }, 4, 1, 48000, 4, 1f, 1f, out var dropped);
+			Assert.That(dropped, Is.GreaterThan(0));
+
+			// Must finish block 1's remaining 3 samples, skip unstarted 5-sample block 2, then play block 3.
+			var dst = new float[7];
+			Assert.That(ring.Read(dst, 1), Is.EqualTo(7));
+			Assert.That(dst, Is.EqualTo(new[] { 1f, 1f, 1f, 3f, 3f, 3f, 3f }));
+
+			// Also verify partial tail preservation when the partially read block itself is non-nominal (5 samples).
+			ring.Write(new[] { 4f, 4f, 4f, 4f, 4f }, 5, 1, 48000, 4, 1f, 1f, out _);
+			ring.Write(new[] { 5f, 5f, 5f, 5f }, 4, 1, 48000, 4, 1f, 1f, out _);
+			var two = new float[2];
+			Assert.That(ring.Read(two, 1), Is.EqualTo(2));
+			Assert.That(two, Is.EqualTo(new[] { 4f, 4f }));
+
+			// Push block 6 (4) + block 7 (4) to force logical overflow past block 4 & 5.
+			ring.Write(new[] { 6f, 6f, 6f, 6f }, 4, 1, 48000, 4, 1f, 1f, out _);
+			ring.Write(new[] { 7f, 7f, 7f, 7f }, 4, 1, 48000, 4, 1f, 1f, out var dropped2);
+			Assert.That(dropped2, Is.GreaterThan(0));
+
+			// Must finish block 4's exact 3 remaining samples, skip blocks 5 & 6, and play block 7.
+			var dst2 = new float[7];
+			Assert.That(ring.Read(dst2, 1), Is.EqualTo(7));
+			Assert.That(dst2, Is.EqualTo(new[] { 4f, 4f, 4f, 7f, 7f, 7f, 7f }));
+		}
+
+		[Test]
+		public void ManyShortOneSampleWritesFollowedByFlushStillPreservePartialBlockTail()
+		{
+			var ring = new PinMameAudioRingBuffer(maxQueuedFrames: 2);
+			ring.SetConsumerChannels(1);
+			ring.ConfigureProducer(inputChannels: 1, sampleRate: 48000, samplesPerFrame: 8);
+
+			// Saturate far beyond 128 writes with 1-sample blocks, then flush.
+			var oneSample = new[] { 9f };
+			for (var i = 0; i < 200; i++) {
+				ring.Write(oneSample, 1, 1, 48000, 8, 1f, 1f, out _);
+			}
+			ring.FlushConsumer();
+
+			// Write nominal 8-sample block 1, read 1 sample, then overflow with blocks 2 and 3.
+			var block1 = new[] { 1f, 1f, 1f, 1f, 1f, 1f, 1f, 1f };
+			var block2 = new[] { 2f, 2f, 2f, 2f, 2f, 2f, 2f, 2f };
+			var block3 = new[] { 3f, 3f, 3f, 3f, 3f, 3f, 3f, 3f };
+			ring.Write(block1, 8, 1, 48000, 8, 1f, 1f, out _);
+
+			var first = new float[1];
+			Assert.That(ring.Read(first, 1), Is.EqualTo(1));
+			Assert.That(first[0], Is.EqualTo(1f));
+
+			ring.Write(block2, 8, 1, 48000, 8, 1f, 1f, out _);
+			ring.Write(block3, 8, 1, 48000, 8, 1f, 1f, out _);
+			ring.Write(block3, 8, 1, 48000, 8, 1f, 1f, out var dropped);
+			Assert.That(dropped, Is.GreaterThan(0));
+
+			var dst = new float[15];
+			Assert.That(ring.Read(dst, 1), Is.EqualTo(15));
+			Assert.That(dst, Is.EqualTo(new[] { 1f, 1f, 1f, 1f, 1f, 1f, 1f, 3f, 3f, 3f, 3f, 3f, 3f, 3f, 3f }));
 		}
 
 		[Test]
@@ -448,31 +564,43 @@ namespace VisualPinball.Engine.PinMAME.Test
 
 			const int totalProducerIterations = 8000;
 			var producerDone = 0;
+			var consumerStage = 0; // 1 = flushed, 2 = mono, 3 = back to stereo, 4 = ready for rate switch, 5 = verified post-rate-switch stereo reads
+			var stopTasks = 0;
 			Exception producerError = null;
 			Exception consumerError = null;
 			long totalSamplesRead = 0;
+			long postFlushStereoSamplesRead = 0;
+			long monoSamplesRead = 0;
+			long postMonoStereoSamplesRead = 0;
+			long postRateSwitchSamplesRead = 0;
 			var invalidSampleSeen = 0;
 
 			var producer = Task.Run(() => {
 				try {
 					var src = new float[64 * 2];
-					for (var iter = 0; iter < totalProducerIterations; iter++) {
-						// Encode a recognizable stereo pair (L = +val, R = -val) for every sample in [0..1].
-						var baseVal = ((iter % 1000) + 1) * 0.0005f;
-						for (var s = 0; s < 64; s++) {
-							src[s * 2] = baseVal;
-							src[s * 2 + 1] = -baseVal;
+					var iter = 0;
+					var switchedSampleRate = false;
+					while ((iter < totalProducerIterations || Volatile.Read(ref consumerStage) < 5) && Volatile.Read(ref stopTasks) == 0) {
+						if (!switchedSampleRate && Volatile.Read(ref consumerStage) >= 4) {
+							switchedSampleRate = true;
+							ring.ConfigureProducer(2, 44100d, 64);
 						}
 
-						var sampleRate = iter == 4000 ? 44100d : 48000d;
-						if (iter == 4000) {
-							ring.ConfigureProducer(2, sampleRate, 64);
+						var sampleRate = switchedSampleRate ? 44100d : 48000d;
+						// Encode recognizable complementary stereo pairs (L + R == 0):
+						// 48 kHz uses L = +val, R = -val; 44.1 kHz uses L = -val, R = +val.
+						var baseVal = ((iter % 1000) + 1) * 0.0005f;
+						var left = sampleRate == 44100d ? -baseVal : baseVal;
+						for (var s = 0; s < 64; s++) {
+							src[s * 2] = left;
+							src[s * 2 + 1] = -left;
 						}
 
 						ring.Write(src, 64, 2, sampleRate, 64, 1f, 1f, out _);
+						iter++;
 
-						if ((iter & 0x3FF) == 0) {
-							Thread.SpinWait(50);
+						if ((iter & 0xFF) == 0) {
+							Thread.Yield();
 						}
 					}
 				} catch (Exception e) {
@@ -486,37 +614,66 @@ namespace VisualPinball.Engine.PinMAME.Test
 				try {
 					var channels = 2;
 					var dst = new float[48 * 2];
-					var cycle = 0;
-					while (Volatile.Read(ref producerDone) == 0 || cycle < 200) {
-						cycle++;
-						if (cycle == 500) {
+					var stage = 0;
+					var stageCycles = 0;
+					while (Volatile.Read(ref producerDone) == 0 && Volatile.Read(ref stopTasks) == 0) {
+						stageCycles++;
+						if (stage == 0 && stageCycles >= 200 && totalSamplesRead > 0) {
 							// Simulate consumer plugin takeover flush.
 							ring.FlushConsumer();
-						} else if (cycle == 1200) {
+							stage = 1;
+							stageCycles = 0;
+							Volatile.Write(ref consumerStage, 1);
+						} else if (stage == 1 && stageCycles >= 200 && postFlushStereoSamplesRead > 0) {
 							// Simulate audio device switch 2ch -> 1ch.
 							channels = 1;
 							dst = new float[48];
 							ring.SetConsumerChannels(channels);
-						} else if (cycle == 2000) {
+							stage = 2;
+							stageCycles = 0;
+							Volatile.Write(ref consumerStage, 2);
+						} else if (stage == 2 && stageCycles >= 200 && monoSamplesRead > 0) {
 							// Switch back 1ch -> 2ch.
 							channels = 2;
 							dst = new float[48 * 2];
 							ring.SetConsumerChannels(channels);
+							stage = 3;
+							stageCycles = 0;
+							Volatile.Write(ref consumerStage, 3);
+						} else if (stage == 3 && stageCycles >= 200 && postMonoStereoSamplesRead > 0) {
+							// Signal producer to switch sample rate 48 kHz -> 44.1 kHz.
+							stage = 4;
+							stageCycles = 0;
+							Volatile.Write(ref consumerStage, 4);
+						} else if (stage == 4 && stageCycles >= 200 && postRateSwitchSamplesRead > 0) {
+							stage = 5;
+							stageCycles = 0;
+							Volatile.Write(ref consumerStage, 5);
 						}
 
 						var read = ring.Read(dst, channels);
 						if (read > 0) {
 							totalSamplesRead += read;
 							if (channels == 2) {
+								if (stage == 1) {
+									postFlushStereoSamplesRead += read;
+								} else if (stage == 3) {
+									postMonoStereoSamplesRead += read;
+								}
 								for (var i = 0; i < read; i += 2) {
 									var l = dst[i];
 									var r = dst[i + 1];
-									if (float.IsNaN(l) || float.IsNaN(r) || System.Math.Abs(l + r) > 1e-5f || l < 0f || l > 1f) {
+									if (float.IsNaN(l) || float.IsNaN(r) || System.Math.Abs(l + r) > 1e-5f || System.Math.Abs(l) > 1f) {
 										Interlocked.Increment(ref invalidSampleSeen);
+									} else if (stage < 4 && l <= 0f) {
+										Interlocked.Increment(ref invalidSampleSeen);
+									} else if (stage >= 4 && l < 0f) {
+										postRateSwitchSamplesRead += 2;
 									}
 								}
 							} else {
-								// L = +baseVal, R = -baseVal => exact mono average is 0.0f.
+								monoSamplesRead += read;
+								// L + R == 0 => exact mono average is 0.0f.
 								for (var i = 0; i < read; i++) {
 									var m = dst[i];
 									if (float.IsNaN(m) || System.Math.Abs(m) > 1e-5f) {
@@ -533,9 +690,20 @@ namespace VisualPinball.Engine.PinMAME.Test
 				}
 			});
 
-			Assert.That(Task.WaitAll(new[] { producer, consumer }, TimeSpan.FromSeconds(15)), Is.True, "Audio stress tasks timed out.");
+			try {
+				Assert.That(Task.WaitAll(new[] { producer, consumer }, TimeSpan.FromSeconds(15)), Is.True, "Audio stress tasks timed out.");
+			} finally {
+				Volatile.Write(ref stopTasks, 1);
+				Task.WaitAll(new[] { producer, consumer }, TimeSpan.FromSeconds(2));
+			}
+
 			Assert.That(producerError, Is.Null);
 			Assert.That(consumerError, Is.Null);
+			Assert.That(Volatile.Read(ref consumerStage), Is.EqualTo(5), "Consumer did not execute flush, channel transitions, and sample-rate switch.");
+			Assert.That(postFlushStereoSamplesRead, Is.GreaterThan(0), "Consumer did not read stereo samples after plugin flush.");
+			Assert.That(monoSamplesRead, Is.GreaterThan(0), "Consumer did not read mono-downmixed samples during channel switch.");
+			Assert.That(postMonoStereoSamplesRead, Is.GreaterThan(0), "Consumer did not read stereo samples after switching back from mono.");
+			Assert.That(postRateSwitchSamplesRead, Is.GreaterThan(0), "Consumer did not read stereo samples after the 48 kHz -> 44.1 kHz rate switch.");
 			Assert.That(invalidSampleSeen, Is.EqualTo(0), "Observed torn or corrupted audio samples.");
 			Assert.That(totalSamplesRead, Is.GreaterThan(0));
 		}

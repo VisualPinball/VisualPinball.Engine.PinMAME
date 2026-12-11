@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Threading;
 using System.Threading.Tasks;
 using NUnit.Framework;
@@ -130,7 +131,7 @@ namespace VisualPinball.Engine.PinMAME.Test
 				coils,
 				cfg => log.Add($"cfg:{cfg.DisplayId}"),
 				f => log.Add($"dmd:{f.Marker}"),
-				c => log.Add($"coil:{c.CoilIds[0]}={c.Intensity}"));
+				c => log.Add($"coil:{c.CoilIds[0]}={c.Intensity.ToString(CultureInfo.InvariantCulture)}"));
 
 			Assert.That(log, Is.EqualTo(new[] {
 				"cfg:dmd0",
@@ -251,7 +252,7 @@ namespace VisualPinball.Engine.PinMAME.Test
 
 			Assert.That(observed19, Is.EqualTo(0f), "Evicted OFF edge must reconcile even while newer events remain queued past ceiling.");
 
-			// Also verify merge-drain terminates cleanly when reconcile runs alongside a display event at maxSequence.
+			// Also verify merge-drain reconciles evicted coil 19 (sequence before DMD 7) BEFORE DMD 7.
 			displays.Configure(0, "dmd0", isDmd: true, width: 2, height: 2, byteLength: 4);
 			coils.Enqueue(19, aliases19, 0f, out _, out _);
 			coils.Enqueue(25, flasher25, 0f, out _, out _);
@@ -259,9 +260,11 @@ namespace VisualPinball.Engine.PinMAME.Test
 			displays.TryEnqueueFrame(0, 0, 0, new byte[] { 7, 0, 0, 0 }); // last event == maxSequence
 
 			var log = new List<string>();
-			PinMameSequencedDispatcher.Drain(sequence, displays, coils, cfg => log.Add("cfg"), f => log.Add($"dmd:{f.Marker}"), c => log.Add($"coil:{c.PinMameId}={c.Intensity}"));
-			Assert.That(log, Does.Contain("dmd:7"));
-			Assert.That(log, Does.Contain("coil:19=0"));
+			PinMameSequencedDispatcher.Drain(sequence, displays, coils, cfg => log.Add("cfg"), f => log.Add($"dmd:{f.Marker}"), c => log.Add($"coil:{c.PinMameId}={c.Intensity.ToString(CultureInfo.InvariantCulture)}"));
+			var coil19Index = log.IndexOf("coil:19=0");
+			var dmd7Index = log.IndexOf("dmd:7");
+			Assert.That(coil19Index, Is.GreaterThanOrEqualTo(0));
+			Assert.That(dmd7Index, Is.GreaterThan(coil19Index), "Evicted coil OFF must reconcile ahead of a later display frame.");
 		}
 
 		[Test]
@@ -334,6 +337,38 @@ namespace VisualPinball.Engine.PinMAME.Test
 		}
 
 		[Test]
+		public void ReconciledEvictedCoilPreservesCaptureOrderAheadOfSurvivingLaterCoilAndDisplay()
+		{
+			var sequence = new PinMameDispatchSequence();
+			var displays = new PinMameDisplayDispatchQueue<int, TestFrame>(
+				(id, _, bytes) => new TestFrame(id, bytes),
+				pendingCapacityPerDisplay: 4,
+				sequence: sequence);
+			var coils = new PinMameCoilDispatchQueue(capacity: 1, sequence: sequence);
+
+			// seq 1: display config
+			displays.Configure(0, "dmd0", isDmd: true, width: 2, height: 2, byteLength: 4);
+			// seq 2: coil A (will be evicted by coil B)
+			coils.Enqueue(10, new[] { "cA" }, 1f, out _, out _);
+			// seq 3: coil B (survives in 1-entry ring, evicting coil A into reconciliation)
+			coils.Enqueue(11, new[] { "cB" }, 1f, out _, out var dropped);
+			Assert.That(dropped, Is.True);
+			// seq 4: display frame
+			displays.TryEnqueueFrame(0, 1, 1, new byte[] { 4, 0, 0, 0 });
+
+			var log = new List<string>();
+			PinMameSequencedDispatcher.Drain(
+				sequence,
+				displays,
+				coils,
+				cfg => log.Add($"cfg:{cfg.DisplayId}"),
+				f => log.Add($"dmd:{f.Marker}"),
+				c => log.Add($"coil:{c.CoilIds[0]}@{c.Sequence}"));
+
+			Assert.That(log, Is.EqualTo(new[] { "cfg:dmd0", "coil:cA@2", "coil:cB@3", "dmd:4" }));
+		}
+
+		[Test]
 		public void ThrowingSubscriberDoesNotPreventRemainingCoilsFromDraining()
 		{
 			var queue = new PinMameCoilDispatchQueue(capacity: 8);
@@ -367,15 +402,19 @@ namespace VisualPinball.Engine.PinMAME.Test
 
 			const int totalEvents = 20000;
 			var producerDone = 0;
+			var cancelProducer = 0;
 			Exception producerError = null;
 			var received = 0;
 			var outOfOrder = 0;
 
 			var producer = Task.Run(() => {
 				try {
-					for (var i = 0; i < totalEvents; i++) {
-						while (queue.Count > 3000) {
+					for (var i = 0; i < totalEvents && Volatile.Read(ref cancelProducer) == 0; i++) {
+						while (queue.Count > 3000 && Volatile.Read(ref cancelProducer) == 0) {
 							Thread.Yield();
+						}
+						if (Volatile.Read(ref cancelProducer) != 0) {
+							break;
 						}
 						queue.Enqueue(i & 31, idArrays[i & 31], i, out _, out _);
 					}
@@ -393,14 +432,19 @@ namespace VisualPinball.Engine.PinMAME.Test
 				received++;
 			};
 
-			var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(10);
-			while ((Volatile.Read(ref producerDone) == 0 || queue.Count > 0) && DateTime.UtcNow < deadline) {
-				if (queue.Drain(onCoil) == 0) {
-					Thread.Yield();
+			try {
+				var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(10);
+				while ((Volatile.Read(ref producerDone) == 0 || queue.Count > 0) && DateTime.UtcNow < deadline) {
+					if (queue.Drain(onCoil) == 0) {
+						Thread.Yield();
+					}
 				}
+				Assert.That(producer.Wait(TimeSpan.FromSeconds(10)), Is.True);
+			} finally {
+				Volatile.Write(ref cancelProducer, 1);
+				producer.Wait(TimeSpan.FromSeconds(2));
 			}
 
-			Assert.That(producer.Wait(TimeSpan.FromSeconds(10)), Is.True);
 			Assert.That(producerError, Is.Null);
 			Assert.That(outOfOrder, Is.EqualTo(0));
 			Assert.That(received, Is.EqualTo(totalEvents));
@@ -431,6 +475,49 @@ namespace VisualPinball.Engine.PinMAME.Test
 			var after = GC.GetAllocatedBytesForCurrentThread();
 
 			Assert.That(lastIntensity, Is.EqualTo(0.5f));
+			Assert.That(after - before, Is.EqualTo(0));
+		}
+
+		[Test]
+		public void ReconciledOverflowDrainsAllocateZeroBytes()
+		{
+			var queue = new PinMameCoilDispatchQueue(capacity: 4);
+			var ids = new string[12][];
+			for (var i = 0; i < ids.Length; i++) {
+				ids[i] = new[] { $"c{i}" };
+			}
+
+			long lastSequence = 0;
+			var outOfOrder = 0;
+			var totalDrained = 0;
+			Action<PendingCoilDispatch> onCoil = c => {
+				if (c.Sequence <= lastSequence) {
+					outOfOrder++;
+				}
+				lastSequence = c.Sequence;
+				totalDrained++;
+			};
+
+			// Warm up scratch growth and heapsort JIT across multi-coil reconciliation batches.
+			for (var i = 0; i < 64; i++) {
+				for (var c = 0; c < ids.Length; c++) {
+					queue.Enqueue(c + 1, ids[c], (c & 1) == 0 ? 1f : 0f, out _, out _);
+				}
+				queue.Drain(onCoil);
+			}
+
+			totalDrained = 0;
+			var before = GC.GetAllocatedBytesForCurrentThread();
+			for (var i = 0; i < 1000; i++) {
+				for (var c = 0; c < ids.Length; c++) {
+					queue.Enqueue(c + 1, ids[c], (c & 1) == 0 ? 1f : 0f, out _, out _);
+				}
+				queue.Drain(onCoil);
+			}
+			var after = GC.GetAllocatedBytesForCurrentThread();
+
+			Assert.That(totalDrained, Is.EqualTo(1000 * ids.Length));
+			Assert.That(outOfOrder, Is.EqualTo(0));
 			Assert.That(after - before, Is.EqualTo(0));
 		}
 	}

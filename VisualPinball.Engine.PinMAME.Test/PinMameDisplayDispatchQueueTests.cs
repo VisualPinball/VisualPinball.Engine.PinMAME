@@ -291,5 +291,107 @@ namespace VisualPinball.Engine.PinMAME.Test
 			Assert.That(received[0], Is.EqualTo(1));
 			Assert.That(received[31], Is.EqualTo(32));
 		}
+
+		[Test]
+		public void FactoryExceptionReturnsCheckedOutSlotWithoutLeakingPool()
+		{
+			var failNext = true;
+			byte[] firstBuffer = null;
+			var distinctBuffers = new HashSet<byte[]>();
+			var queue = new PinMameDisplayDispatchQueue<TestDisplayFormat, TestFrame>(
+				(id, fmt, bytes) => {
+					firstBuffer ??= bytes;
+					distinctBuffers.Add(bytes);
+					if (failNext) {
+						throw new InvalidOperationException("factory failed");
+					}
+					return new TestFrame(id, fmt, bytes);
+				},
+				pendingCapacityPerDisplay: 2);
+
+			queue.Configure(0, "dmd0", isDmd: true, width: 2, height: 2, byteLength: 4);
+			var frame = new byte[] { 1, 2, 3, 4 };
+
+			// Trigger repeated factory failures on the span overload: the exact same checked-out
+			// slot must be returned to the LIFO free pool and reused on every subsequent attempt.
+			for (var i = 0; i < 6; i++) {
+				Assert.Throws<InvalidOperationException>(() =>
+					queue.TryEnqueueFrame(0, TestDisplayFormat.Dmd8, (int)TestDisplayFormat.Dmd8, frame));
+			}
+
+			// Exercise the IntPtr overload's try/finally slot return path as well.
+			var native = Marshal.AllocHGlobal(4);
+			try {
+				Marshal.Copy(frame, 0, native, 4);
+				for (var i = 0; i < 6; i++) {
+					Assert.Throws<InvalidOperationException>(() =>
+						queue.TryEnqueueFrame(0, TestDisplayFormat.Dmd8, (int)TestDisplayFormat.Dmd8, native, 4));
+				}
+			} finally {
+				Marshal.FreeHGlobal(native);
+			}
+
+			failNext = false;
+			Assert.That(queue.TryEnqueueFrame(0, TestDisplayFormat.Dmd8, (int)TestDisplayFormat.Dmd8, frame), Is.True);
+			Assert.That(firstBuffer, Is.Not.Null);
+			Assert.That(distinctBuffers.Count, Is.EqualTo(1), "Factory failures must recycle the exact same slot instead of leaking and allocating fallback slots.");
+
+			var frames = 0;
+			byte[] deliveredBuffer = null;
+			queue.Drain(_ => { }, f => {
+				frames++;
+				deliveredBuffer = f.Data;
+			});
+			Assert.That(frames, Is.EqualTo(1));
+			Assert.That(ReferenceEquals(deliveredBuffer, firstBuffer), Is.True);
+		}
+
+		[Test]
+		public void EnqueueCancelledByConcurrentReconfigureOrClearReturnsFalse()
+		{
+			PinMameDisplayDispatchQueue<TestDisplayFormat, TestFrame> queue = null;
+			var actionOnFactory = 0; // 1 = Configure, 2 = Clear
+			queue = new PinMameDisplayDispatchQueue<TestDisplayFormat, TestFrame>(
+				(id, fmt, bytes) => {
+					var action = actionOnFactory;
+					actionOnFactory = 0;
+					if (action == 1) {
+						// Simulate Configure() replacing the channel generation while this frame is in flight.
+						queue.Configure(0, "dmd0", isDmd: true, width: 4, height: 2, byteLength: 8);
+					} else if (action == 2) {
+						// Simulate Clear() cancelling the channel generation while this frame is in flight.
+						queue.Clear();
+					}
+					return new TestFrame(id, fmt, bytes);
+				},
+				pendingCapacityPerDisplay: 2);
+
+			// Part 1: Concurrent Configure() replaces generation mid-enqueue.
+			queue.Configure(0, "dmd0", isDmd: true, width: 2, height: 2, byteLength: 4);
+			queue.Drain(_ => { }, _ => { });
+
+			actionOnFactory = 1;
+			var acceptedAfterReconfigure = queue.TryEnqueueFrame(0, TestDisplayFormat.Dmd8, (int)TestDisplayFormat.Dmd8, new byte[] { 1, 2, 3, 4 }, out var droppedAfterReconfigure);
+			Assert.That(acceptedAfterReconfigure, Is.False);
+			Assert.That(droppedAfterReconfigure, Is.False);
+
+			var configs = 0;
+			var frames = 0;
+			queue.Drain(_ => configs++, _ => frames++);
+			Assert.That(configs, Is.EqualTo(1));
+			Assert.That(frames, Is.EqualTo(0));
+
+			// Part 2: Concurrent Clear() cancels generation mid-enqueue.
+			actionOnFactory = 2;
+			var acceptedAfterClear = queue.TryEnqueueFrame(0, TestDisplayFormat.Dmd8, (int)TestDisplayFormat.Dmd8, new byte[] { 1, 2, 3, 4, 5, 6, 7, 8 }, out var droppedAfterClear);
+			Assert.That(acceptedAfterClear, Is.False);
+			Assert.That(droppedAfterClear, Is.False);
+
+			configs = 0;
+			frames = 0;
+			queue.Drain(_ => configs++, _ => frames++);
+			Assert.That(configs, Is.EqualTo(0));
+			Assert.That(frames, Is.EqualTo(0));
+		}
 	}
 }

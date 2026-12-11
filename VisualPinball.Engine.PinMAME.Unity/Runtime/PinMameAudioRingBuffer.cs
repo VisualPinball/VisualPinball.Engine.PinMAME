@@ -80,7 +80,12 @@ namespace VisualPinball.Engine.PinMAME
 			public readonly int FrameUnitSamples;
 			public readonly int MaxQueuedSamples;
 			public readonly int Capacity;
+			public readonly int CapacityFrames;
 			public readonly float[] Buffer;
+			// One byte per ring frame (indexed by framePos % CapacityFrames): 1 marks the last
+			// frame of a written block, 0 marks an interior frame. Sized to the full PCM ring
+			// so block-boundary tracking can never saturate regardless of write size.
+			public readonly byte[] BlockEndFlags;
 
 			// Single atomic 64-bit publication of (WritePos, DropToPos) — wait-free for both threads.
 			public long PublishedCursors;
@@ -91,6 +96,8 @@ namespace VisualPinball.Engine.PinMAME
 
 			// Consumer-owned cursor (always a multiple of OutputChannels, monotonically non-decreasing).
 			public long ReadPos;
+			// Consumer-only flag indicating ReadPos sits at an exact block boundary (true initially at 0).
+			public bool ConsumerAtBlockBoundary;
 
 			// Atomic 3-slot overflow handoff pool used only when the physical ring has no
 			// non-overlapping space left: 3 total slots vs 4 recycle bins guarantees no slot is ever lost.
@@ -110,7 +117,10 @@ namespace VisualPinball.Engine.PinMAME
 				FrameUnitSamples = System.Math.Max(1, samplesPerFrame * outputChannels);
 				MaxQueuedSamples = maxQueuedSamples;
 				Capacity = capacity;
+				CapacityFrames = capacity / outputChannels;
 				Buffer = new float[capacity];
+				BlockEndFlags = new byte[CapacityFrames];
+				ConsumerAtBlockBoundary = true;
 				ProducerSpare0 = new OverflowSlot(overflowSlotCapacity);
 				ProducerSpare1 = new OverflowSlot(overflowSlotCapacity);
 				RecycledSlots[0] = new OverflowSlot(overflowSlotCapacity);
@@ -201,6 +211,7 @@ namespace VisualPinball.Engine.PinMAME
 				RecycleSlot(ring, pendingOverflow);
 			}
 			ReadPublishedCursors(ring, out var writePos, out _);
+			ring.ConsumerAtBlockBoundary = true;
 			Interlocked.Exchange(ref ring.ReadPos, writePos);
 		}
 
@@ -285,6 +296,7 @@ namespace VisualPinball.Engine.PinMAME
 
 			var writeOffset = (int)(writePos % ring.Capacity);
 			WriteConvertedSamples(src, frameCount, inputChannels, ring.Buffer, writeOffset, ring.Capacity, outChannels, previousGain, targetGain);
+			MarkBlockEnd(ring, writePos / outChannels, frameCount);
 
 			var newWritePos = writePos + incoming;
 			if (effectiveBuffered >= ring.MaxQueuedSamples) {
@@ -339,10 +351,13 @@ namespace VisualPinball.Engine.PinMAME
 				writtenToDest = CopyFromOverflowSlot(ring, ring.ConsumerOverflowTail, destination, writtenToDest, alignedDestLength);
 				// If finishing the overflow tail filled destination, still advance ReadPos past any
 				// already-discarded ring samples so physical ring capacity frees immediately.
-				if (ring.ConsumerOverflowTail == null && writtenToDest >= alignedDestLength && readPos % ring.FrameUnitSamples == 0) {
+				if (ring.ConsumerOverflowTail == null
+				    && writtenToDest >= alignedDestLength
+				    && ring.ConsumerAtBlockBoundary) {
 					ReadPublishedCursors(ring, out var tailWritePos, out var tailDropTo);
 					if (tailDropTo > readPos) {
 						readPos = tailDropTo < tailWritePos ? tailDropTo : tailWritePos;
+						ring.ConsumerAtBlockBoundary = true;
 						Interlocked.Exchange(ref ring.ReadPos, readPos);
 					}
 				}
@@ -358,7 +373,7 @@ namespace VisualPinball.Engine.PinMAME
 
 				// Before jumping past discarded samples (from either logical overflow or a pending
 				// physical-overflow slot), finish the remaining tail of any partially read block.
-				if ((dropTo > readPos || hasPendingOverflow) && readPos % ring.FrameUnitSamples != 0) {
+				if ((dropTo > readPos || hasPendingOverflow) && !ring.ConsumerAtBlockBoundary) {
 					var tailTarget = hasPendingOverflow ? writePos : dropTo;
 					if (!FinishActivePartialBlockTail(ring, ref readPos, tailTarget, writePos, destination, ref writtenToDest, alignedDestLength)) {
 						break;
@@ -375,6 +390,7 @@ namespace VisualPinball.Engine.PinMAME
 							RecycleSlot(ring, overflow);
 							if (dropTo > readPos) {
 								readPos = dropTo < writePos ? dropTo : writePos;
+								ring.ConsumerAtBlockBoundary = true;
 								Interlocked.Exchange(ref ring.ReadPos, readPos);
 							}
 							continue;
@@ -383,6 +399,7 @@ namespace VisualPinball.Engine.PinMAME
 						var targetReadPos = overflow.DiscardUpToWritePos > dropTo ? overflow.DiscardUpToWritePos : dropTo;
 						if (targetReadPos > readPos) {
 							readPos = targetReadPos < writePos ? targetReadPos : writePos;
+							ring.ConsumerAtBlockBoundary = true;
 							Interlocked.Exchange(ref ring.ReadPos, readPos);
 						}
 
@@ -394,6 +411,7 @@ namespace VisualPinball.Engine.PinMAME
 
 				if (dropTo > readPos) {
 					readPos = dropTo < writePos ? dropTo : writePos;
+					ring.ConsumerAtBlockBoundary = true;
 					Interlocked.Exchange(ref ring.ReadPos, readPos);
 				}
 
@@ -407,6 +425,8 @@ namespace VisualPinball.Engine.PinMAME
 				CopyFromRing(ring, readPos, destination, writtenToDest, toRead);
 				writtenToDest += toRead;
 				readPos += toRead;
+				var lastReadFrame = (readPos / ring.OutputChannels) - 1;
+				ring.ConsumerAtBlockBoundary = ring.BlockEndFlags[lastReadFrame % ring.CapacityFrames] != 0;
 				Interlocked.Exchange(ref ring.ReadPos, readPos);
 				break;
 			}
@@ -441,6 +461,24 @@ namespace VisualPinball.Engine.PinMAME
 			dropToPos = (writeFrames - offsetFrames) * ring.OutputChannels;
 		}
 
+		private static void MarkBlockEnd(ChannelRing ring, long startFrame, int frameCount)
+		{
+			var capacityFrames = ring.CapacityFrames;
+			var offset = (int)(startFrame % capacityFrames);
+			if (frameCount > 1) {
+				var clearCount = frameCount - 1;
+				var firstClear = System.Math.Min(clearCount, capacityFrames - offset);
+				Array.Clear(ring.BlockEndFlags, offset, firstClear);
+				var secondClear = clearCount - firstClear;
+				if (secondClear > 0) {
+					Array.Clear(ring.BlockEndFlags, 0, secondClear);
+				}
+			}
+
+			var endOffset = (offset + frameCount - 1) % capacityFrames;
+			ring.BlockEndFlags[endOffset] = 1;
+		}
+
 		private static bool FinishActivePartialBlockTail(
 			ChannelRing ring,
 			ref long readPos,
@@ -450,21 +488,38 @@ namespace VisualPinball.Engine.PinMAME
 			ref int writtenToDest,
 			int alignedDestLength)
 		{
-			var mod = readPos % ring.FrameUnitSamples;
-			if (mod == 0) {
+			var maxEnd = discardBound < writePos ? discardBound : writePos;
+			if (maxEnd <= readPos) {
+				ring.ConsumerAtBlockBoundary = true;
 				return true;
 			}
 
-			var tailEnd = readPos + (ring.FrameUnitSamples - mod);
-			if (tailEnd > discardBound) {
-				tailEnd = discardBound;
-			}
-			if (tailEnd > writePos) {
-				tailEnd = writePos;
+			var outChannels = ring.OutputChannels;
+			var startFrame = readPos / outChannels;
+			var maxEndFrame = maxEnd / outChannels;
+			var capacityFrames = ring.CapacityFrames;
+			var flags = ring.BlockEndFlags;
+
+			// Scan forward through unread frames to locate the end of the active partial block.
+			// All frames in [startFrame, maxEndFrame) are immutable until ReadPos advances.
+			var offset = (int)(startFrame % capacityFrames);
+			var framesToScan = (int)(maxEndFrame - startFrame);
+			var tailFrames = framesToScan;
+			for (var i = 0; i < framesToScan; i++) {
+				if (flags[offset] != 0) {
+					tailFrames = i + 1;
+					break;
+				}
+				offset++;
+				if (offset == capacityFrames) {
+					offset = 0;
+				}
 			}
 
+			var tailEnd = (startFrame + tailFrames) * outChannels;
 			var tailRemaining = (int)(tailEnd - readPos);
 			if (tailRemaining <= 0) {
+				ring.ConsumerAtBlockBoundary = true;
 				return true;
 			}
 
@@ -473,9 +528,10 @@ namespace VisualPinball.Engine.PinMAME
 				CopyFromRing(ring, readPos, destination, writtenToDest, copyTail);
 				writtenToDest += copyTail;
 				readPos += copyTail;
+				ring.ConsumerAtBlockBoundary = readPos >= tailEnd;
 				Interlocked.Exchange(ref ring.ReadPos, readPos);
 			}
-			return readPos >= tailEnd;
+			return ring.ConsumerAtBlockBoundary;
 		}
 
 		private static void CopyFromRing(ChannelRing ring, long readPos, float[] destination, int destOffset, int count)
