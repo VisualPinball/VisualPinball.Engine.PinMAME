@@ -27,7 +27,9 @@ The Unity package is build and published to our registry on every merge to maste
 
 ## Experimental wired flippers
 
-Close Unity before changing native plugins. On x64 Windows or Linux, run `python native/build-wired-flippers.py --deploy` from this repository with Git, Python 3, CMake, a C/C++ toolchain and the .NET SDK installed. The script fetches [feat/wpc-wired-flippers](https://github.com/vpinball/pinmame/tree/feat/wpc-wired-flippers), logs the commit, builds libpinmame for the host and deploys it with the wrapper. For the Player dependency build, set `VPE_WIRED_FLIPPERS=1` in the environment for that invocation on the target platform. Cross-compiling the experimental library is unsupported.
+Close Unity before changing native plugins. On x64 Windows or Linux, run `python native/build-wired-flippers.py --deploy` from this repository with Git, Python 3, CMake, a C/C++ toolchain and the .NET SDK installed. The script fetches [feat/wpc-wired-flippers](https://github.com/vpinball/pinmame/tree/feat/wpc-wired-flippers), logs the commit, builds libpinmame for the host and deploys it with the wrapper. Cross-compiling the experimental library is unsupported.
+
+Only the separate Player dependency script reads `VPE_WIRED_FLIPPERS=1`. Set it in the environment when running the Player's `Installer~/ci/prepare.ps1 dependencies` step on the target platform. That step runs the Python helper above. Running `dotnet build` directly uses the packaged library even when the flag is set.
 
 For repeatable comparisons, set `VPE_PINMAME_REVISION` to the full commit SHA from the first build. If the branch moves, the next experimental build stops before compilation or deployment. To restore the packaged library, unset `VPE_WIRED_FLIPPERS` and run `dotnet build VisualPinball.Engine.PinMAME -c Release`. Rebuild the Player after switching libraries. Compare both builds with the same table, ROM, time fence and graphics settings.
 
