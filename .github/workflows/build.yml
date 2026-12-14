@@ -21,7 +21,7 @@ jobs:
             rid: osx
           - os: macos-latest
             rid: ios-arm64
-          - os: ubuntu-22.04
+          - os: ubuntu-24.04
             rid: linux-x64
           - os: ubuntu-22.04
             rid: android-arm64-v8a

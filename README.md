@@ -27,7 +27,9 @@ The Unity package is build and published to our registry on every merge to maste
 
 ## Desktop libpinmame
 
-Desktop wrapper builds fetch and compile the branch named by `BRANCH` in [native/build-pinmame.py](native/build-pinmame.py). The current branch tests [wired WPC flippers](https://github.com/vpinball/pinmame/pull/886). To switch back, set `BRANCH = "master"` and rebuild. The build logs the exact commit.
+Desktop builds always follow the tip of the branch named by `BRANCH` in [native/build-pinmame.py](native/build-pinmame.py). This is the only source setting. The build logs the exact commit for comparing runs. There is no environment override or revision pin.
+
+The current branch tests [wired WPC flippers](https://github.com/vpinball/pinmame/pull/886). To switch back, set `BRANCH = "master"` and rebuild. Upstream master uses `std::format`, so Linux builds of master need a standard library with that support, such as GCC 13's libstdc++.
 
 Close Unity and run `dotnet build VisualPinball.Engine.PinMAME -c Release` from this repository with Git, Python 3, CMake 3.25 or newer and a C++20 toolchain installed. Windows supports x64 and x86. Linux builds x64, and macOS builds a universal library. Building Linux x64 from Windows uses the Linux toolchain in WSL. Mobile builds continue to use the native package.
 
