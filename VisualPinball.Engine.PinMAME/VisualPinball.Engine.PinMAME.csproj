@@ -41,7 +41,10 @@
     <!-- PinMameDotNet P/Invokes "pinmame" on Windows. The win-x64 native package ships
          pinmame64.dll, so copy it as pinmame.dll for Unity to resolve it. -->
     <ItemGroup Condition="'$(RuntimeIdentifier)' == 'win-x64'">
-      <RenamedPlugins Include="$(NuGetPackageRoot)pinmame.native.$(RuntimeIdentifier)/$(PinMameNativeVersion)/runtimes/$(RuntimeIdentifier)/native/pinmame64.dll">
+      <RenamedPlugins Condition="'$(WiredFlippersLibrary)' == ''" Include="$(NuGetPackageRoot)pinmame.native.$(RuntimeIdentifier)/$(PinMameNativeVersion)/runtimes/$(RuntimeIdentifier)/native/pinmame64.dll">
+        <DestinationFile>..\VisualPinball.Engine.PinMAME.Unity\Plugins\$(RuntimeIdentifier)\pinmame.dll</DestinationFile>
+      </RenamedPlugins>
+      <RenamedPlugins Condition="'$(WiredFlippersLibrary)' != ''" Include="$(WiredFlippersLibrary)">
         <DestinationFile>..\VisualPinball.Engine.PinMAME.Unity\Plugins\$(RuntimeIdentifier)\pinmame.dll</DestinationFile>
       </RenamedPlugins>
     </ItemGroup>
@@ -59,7 +62,8 @@
          that name and remove the versioned copy, which nothing loads. On Windows (a cross-build)
          the pattern libpinmame.so.* also matches libpinmame.so itself, hence its exclusion. -->
     <ItemGroup Condition="'$(RuntimeIdentifier)' == 'linux-x64'">
-      <_LinuxPinMame Include="$(NuGetPackageRoot)pinmame.native.$(RuntimeIdentifier)/$(PinMameNativeVersion)/runtimes/$(RuntimeIdentifier)/native/libpinmame.so.*" />
+      <_LinuxPinMame Condition="'$(WiredFlippersLibrary)' == ''" Include="$(NuGetPackageRoot)pinmame.native.$(RuntimeIdentifier)/$(PinMameNativeVersion)/runtimes/$(RuntimeIdentifier)/native/libpinmame.so.*" />
+      <_LinuxPinMame Condition="'$(WiredFlippersLibrary)' != ''" Include="$(WiredFlippersLibrary)" />
       <_LinuxPinMameVersioned Include="..\VisualPinball.Engine.PinMAME.Unity\Plugins\$(RuntimeIdentifier)\libpinmame.so.*" Exclude="..\VisualPinball.Engine.PinMAME.Unity\Plugins\$(RuntimeIdentifier)\*.meta;..\VisualPinball.Engine.PinMAME.Unity\Plugins\$(RuntimeIdentifier)\libpinmame.so" />
     </ItemGroup>
     <Copy Condition="'@(_LinuxPinMame)' != ''" SourceFiles="@(_LinuxPinMame)" DestinationFiles="..\VisualPinball.Engine.PinMAME.Unity\Plugins\$(RuntimeIdentifier)\libpinmame.so" SkipUnchangedFiles="true" />
