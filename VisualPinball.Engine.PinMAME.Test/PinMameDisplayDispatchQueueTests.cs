@@ -393,5 +393,41 @@ namespace VisualPinball.Engine.PinMAME.Test
 			Assert.That(configs, Is.EqualTo(0));
 			Assert.That(frames, Is.EqualTo(0));
 		}
+
+		[Test]
+		public void DisplayWithOwnCapacityKeepsOnlyItsLatestFrames()
+		{
+			var queue = new PinMameDisplayDispatchQueue<TestDisplayFormat, TestFrame>(
+				(id, fmt, bytes) => new TestFrame(id, fmt, bytes),
+				pendingCapacityPerDisplay: 4);
+
+			queue.Configure(0, "video", isDmd: true, width: 2, height: 2, byteLength: 4, pendingCapacity: 1);
+			queue.Configure(1, "dmd", isDmd: true, width: 2, height: 2, byteLength: 4);
+			var frameData = new byte[4];
+			for (byte i = 1; i <= 4; i++) {
+				Array.Fill(frameData, i);
+				Assert.That(queue.TryEnqueueFrame(0, TestDisplayFormat.Dmd8, (int)TestDisplayFormat.Dmd8, frameData, out var videoDropped), Is.True);
+				Assert.That(videoDropped, Is.EqualTo(i > 1));
+				Assert.That(queue.TryEnqueueFrame(1, TestDisplayFormat.Dmd8, (int)TestDisplayFormat.Dmd8, frameData, out var dmdDropped), Is.True);
+				Assert.That(dmdDropped, Is.False);
+			}
+
+			var video = new List<byte>();
+			var dmd = new List<byte>();
+			queue.Drain(_ => { }, frame => (frame.Id == "video" ? video : dmd).Add(frame.Data[0]));
+			Assert.That(video, Is.EqualTo(new byte[] { 4 }));
+			Assert.That(dmd, Is.EqualTo(new byte[] { 1, 2, 3, 4 }));
+		}
+
+		[TestCase(-1)]
+		[TestCase(5)]
+		public void DisplayCapacityOutsideTheQueuesIsRejected(int pendingCapacity)
+		{
+			var queue = new PinMameDisplayDispatchQueue<TestDisplayFormat, TestFrame>(
+				(id, fmt, bytes) => new TestFrame(id, fmt, bytes),
+				pendingCapacityPerDisplay: 4);
+			Assert.Throws<ArgumentOutOfRangeException>(() =>
+				queue.Configure(0, "video", isDmd: true, width: 2, height: 2, byteLength: 4, pendingCapacity: pendingCapacity));
+		}
 	}
 }

@@ -141,6 +141,7 @@ namespace VisualPinball.Engine.PinMAME
 			public int PendingHead;
 			public int PendingTail;
 			public int PendingCount;
+			public int MaxPending;
 			public int Generation;
 			public DisplayGeneration CurrentGeneration;
 
@@ -210,7 +211,7 @@ namespace VisualPinball.Engine.PinMAME
 
 		public int DisplayCount => Volatile.Read(ref _displayCount);
 
-		public long Configure(int index, string displayId, bool isDmd, int width, int height, int byteLength)
+		public long Configure(int index, string displayId, bool isDmd, int width, int height, int byteLength, int pendingCapacity = 0)
 		{
 			if (index < 0) {
 				throw new ArgumentOutOfRangeException(nameof(index));
@@ -221,11 +222,15 @@ namespace VisualPinball.Engine.PinMAME
 			if (byteLength <= 0) {
 				throw new ArgumentOutOfRangeException(nameof(byteLength));
 			}
+			if (pendingCapacity < 0 || pendingCapacity > _pendingCapacity) {
+				throw new ArgumentOutOfRangeException(nameof(pendingCapacity));
+			}
 
 			lock (_lock) {
 				var channel = GetOrCreateChannelLocked(index);
 				var generationNumber = ++channel.Generation;
-				channel.CurrentGeneration = new DisplayGeneration(generationNumber, displayId, byteLength, _slotCount);
+				channel.CurrentGeneration = new DisplayGeneration(generationNumber, displayId, byteLength, pendingCapacity > 0 ? pendingCapacity + 2 : _slotCount);
+				channel.MaxPending = pendingCapacity > 0 ? pendingCapacity : _pendingCapacity;
 
 				var sequence = _sequence.Next();
 				_pendingConfigs.Enqueue(new PinMameDisplayConfigEvent(index, displayId, isDmd, width, height, byteLength, generationNumber, sequence));
@@ -489,7 +494,7 @@ namespace VisualPinball.Engine.PinMAME
 					return false;
 				}
 
-				if (channel.PendingCount == _pendingCapacity) {
+				while (channel.PendingCount >= channel.MaxPending) {
 					var evicted = channel.DequeuePending();
 					_pendingTotalCount--;
 					droppedOldest = true;
@@ -521,7 +526,7 @@ namespace VisualPinball.Engine.PinMAME
 				return channel;
 			}
 
-			channel = new DisplayChannel(index, _pendingCapacity);
+			channel = new DisplayChannel(index, _pendingCapacity) { MaxPending = _pendingCapacity };
 			if ((uint)index < DenseChannelCapacity) {
 				_denseChannels[index] = channel;
 			} else {
