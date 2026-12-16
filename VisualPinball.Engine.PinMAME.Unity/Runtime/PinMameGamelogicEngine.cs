@@ -769,6 +769,8 @@ namespace VisualPinball.Engine.PinMAME
 		// Diagnostics. The native library is loaded once per process, so its version is static.
 		private static string _nativeVersion;
 		private static string _nativeVersionOf;
+		// a video frame is megabytes, and only the latest one matters
+		private const int VideoFrameCapacity = 1;
 		private static string _nativeLibraryPath;
 		[NonSerialized] private string _romFolder;
 		[NonSerialized] private string _nvramFolder;
@@ -1862,6 +1864,15 @@ namespace VisualPinball.Engine.PinMAME
 				}
 				DisplayDispatchQueue.Configure(index, displayId, isDmd: true, displayLayout.Width, displayLayout.Height, byteLength);
 
+			} else if (displayLayout.IsVideo) {
+				if (displayLayout.FrameSize <= 0) {
+					return;
+				}
+				// shares the DMDs' IDs, since it's drawn by the same component
+				var displayId = GetDisplayId(true, index);
+				DisplayDispatchQueue.Configure(index, displayId, isDmd: true, displayLayout.Width, displayLayout.Height, displayLayout.FrameSize, VideoFrameCapacity);
+				Logger.Info($"[PinMAME] Display {displayId} is a {displayLayout.Width}x{displayLayout.Height} video display with {displayLayout.Depth} bits per pixel.");
+
 			} else {
 				var displayId = GetDisplayId(false, index);
 				var byteLength = displayLayout.Length * 2;
@@ -1882,7 +1893,7 @@ namespace VisualPinball.Engine.PinMAME
 		{
 			MarkPinMameCallbackActivity();
 
-			if (displayLayout.IsDmd) {
+			if (displayLayout.IsDmd || displayLayout.IsVideo) {
 				UpdateDmd(index, displayLayout, framePtr);
 
 			} else {
@@ -1892,7 +1903,10 @@ namespace VisualPinball.Engine.PinMAME
 
 		private void UpdateDmd(int index, PinMameDisplayLayout displayLayout, IntPtr framePtr)
 		{
-			var format = GetRequestedDmdDisplayFrameFormat(displayLayout);
+			var format = displayLayout.IsVideo ? GetDisplayFrameFormat(displayLayout) : GetRequestedDmdDisplayFrameFormat(displayLayout);
+			if (framePtr == IntPtr.Zero && displayLayout.IsVideo) {
+				return; // the picture didn't change
+			}
 			if (framePtr == IntPtr.Zero) {
 				if (DroppedFrameThrottle.ShouldLog(out var suppressed)) {
 					Logger.Warn("[PinMAME] Dropping DMD frame of display {Index}, the frame pointer is null ({Suppressed} similar suppressed).", index, suppressed);
@@ -1902,12 +1916,12 @@ namespace VisualPinball.Engine.PinMAME
 
 			// Preserve the encoding at capture time: another consumer can change the provider mode before dispatch.
 			// Pooled DisplayFrameData buffers are owned by DisplayDispatchQueue and valid only during OnDisplayUpdateFrame.
-			var copyLength = displayLayout.Width * displayLayout.Height;
+			var copyLength = displayLayout.FrameSize;
 			if (!DisplayDispatchQueue.TryEnqueueFrame(index, format, (int)format, framePtr, copyLength, out var droppedOldest)) {
 				if (DroppedFrameThrottle.ShouldLog(out var suppressed)) {
 					Logger.Warn("[PinMAME] Dropping DMD frame of unknown display {Index} ({Width}x{Height}, {Suppressed} similar suppressed).", index, displayLayout.Width, displayLayout.Height, suppressed);
 				}
-			} else if (droppedOldest && DroppedFrameThrottle.ShouldLog(out var suppressed)) {
+			} else if (droppedOldest && !displayLayout.IsVideo && DroppedFrameThrottle.ShouldLog(out var suppressed)) {
 				Logger.Warn("[PinMAME] Display {Index} frame queue fell behind, dropped oldest queued DMD frame ({Suppressed} similar suppressed).", index, suppressed);
 			}
 		}
@@ -1937,6 +1951,13 @@ namespace VisualPinball.Engine.PinMAME
 			if (layout.IsDmd) {
 				return DisplayFrameFormat.Dmd8;
 			}
+			if (layout.IsVideo) {
+				return layout.Depth switch {
+					16 => DisplayFrameFormat.Dmd565,
+					24 => DisplayFrameFormat.Video24,
+					_ => throw new NotSupportedException($"Unsupported video display format: {layout}.")
+				};
+			}
 
 			switch (layout.Type) {
 				case PinMameDisplayType.Seg8:   // 7  segments and comma
@@ -1964,9 +1985,6 @@ namespace VisualPinball.Engine.PinMAME
 				case PinMameDisplayType.Seg7 | PinMameDisplayType.NoDisp:
 					return DisplayFrameFormat.Segment;
 
-				case PinMameDisplayType.Video:
-					break;
-
 				case PinMameDisplayType.SegAll:
 				case PinMameDisplayType.Import:
 				case PinMameDisplayType.SegMask:
@@ -1979,8 +1997,6 @@ namespace VisualPinball.Engine.PinMAME
 				default:
 					throw new ArgumentOutOfRangeException(nameof(layout), layout, null);
 			}
-
-			throw new NotImplementedException($"Still unsupported segmented display format: {layout}.");
 		}
 
 		private DisplayFrameFormat GetRequestedDmdDisplayFrameFormat(PinMameDisplayLayout layout)
