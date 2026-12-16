@@ -14,7 +14,8 @@ namespace VisualPinball.Engine.PinMAME
 	public class PinMameOutputModelTests
 	{
 		// Single generations from pinmame/src/wpc/gen.h.
-		private const ulong WpcDmd = 0x04, Wpc95 = 0x80, Whitestar = 0x0004000000000, Gts80 = 0x0000200000000, Gts80B = 0x0000400000000;
+		private const ulong WpcDmd = 0x04, Wpc95 = 0x80, Whitestar = 0x0004000000000, Gts80 = 0x0000200000000, Gts80B = 0x0000400000000,
+			Spike1 = 0x40000000000000, Spike2 = 0x80000000000000;
 
 		[Test]
 		public void SamLampsAreBinaryUpToEightyAndPhysicalAbove()
@@ -34,6 +35,16 @@ namespace VisualPinball.Engine.PinMAME
 			Assert.That(model.IsPhysicalLamp(80), Is.True);
 		}
 
+		[TestCase(Spike1)]
+		[TestCase(Spike2)]
+		public void SpikeLampsAreAllPhysical(ulong generation)
+		{
+			var model = new PinMameOutputModel(generation);
+			Assert.That(model.IsPhysicalLamp(1), Is.True);
+			Assert.That(model.IsPhysicalLamp(80), Is.True);
+			Assert.That(model.IsPhysicalLamp(286), Is.True);
+		}
+
 		[TestCase(WpcDmd)]
 		[TestCase(Wpc95)]
 		[TestCase(Whitestar)]
@@ -49,6 +60,8 @@ namespace VisualPinball.Engine.PinMAME
 		[TestCase(PinMameOutputModel.GenCapcom, true)]
 		[TestCase(PinMameOutputModel.GenPinHeck, true)]
 		[TestCase(PinMameOutputModel.GenP2K, true)]
+		[TestCase(Spike1, true)]
+		[TestCase(Spike2, true)]
 		[TestCase(WpcDmd, false)]
 		[TestCase(Wpc95, false)]
 		[TestCase(Whitestar, false)]
