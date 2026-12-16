@@ -768,6 +768,7 @@ namespace VisualPinball.Engine.PinMAME
 
 		// Diagnostics. The native library is loaded once per process, so its version is static.
 		private static string _nativeVersion;
+		private static string _nativeVersionOf;
 		private static string _nativeLibraryPath;
 		[NonSerialized] private string _romFolder;
 		[NonSerialized] private string _nvramFolder;
@@ -1340,10 +1341,19 @@ namespace VisualPinball.Engine.PinMAME
 				}
 				Logger.Debug($"[PinMAME] Pre-start wait: {swStop.ElapsedMilliseconds}ms (WasRunning={wasRunning}, WasStopping={wasStopping}, IsRunning={PinMame.PinMame.IsRunning}, RunState={PinMame.PinMame.RunState}, StopInProgress={PinMame.PinMame.IsStopInProgress})");
 
+				var isNewerMachine = PinMameNativeLibrary.Select(RunningRom, rom => {
+					try {
+						PinMame.PinMame.Instance(PinMameAudioFormat.AudioFormatFloat, AudioSettings.outputSampleRate, vpmPath).GetGame(rom);
+						return true;
+					} catch (InvalidOperationException) {
+						return false;
+					}
+				});
 				_pinMame = PinMame.PinMame.Instance(PinMameAudioFormat.AudioFormatFloat, AudioSettings.outputSampleRate, vpmPath);
 				// Re-apply config each init (important when Domain Reload is disabled).
 				_pinMame.ApplyConfig();
-				if (_nativeVersion == null) {
+				if (_nativeVersion == null || !string.Equals(_nativeVersionOf, PinMame.PinMame.NativeLibraryPath, StringComparison.Ordinal)) {
+					_nativeVersionOf = PinMame.PinMame.NativeLibraryPath;
 					// the native library is loaded now
 					ReadNativeVersion(out _nativeVersion, out _nativeLibraryPath);
 					Logger.Info("[PinMAME] libpinmame {Version} ({Path:l}), pinmame-dotnet {WrapperVersion}.", _nativeVersion, _nativeLibraryPath ?? "path unknown", WrapperVersion);
@@ -1388,6 +1398,10 @@ namespace VisualPinball.Engine.PinMAME
 
 				_pinMame.SetHandleKeyboard(false);
 				_pinMame.SetHandleMechanics(DisableMechs ? 0 : 0xFF);
+				if (isNewerMachine) {
+					// their lamps are LEDs that fade: report lamps and solenoids as levels from 0 to 255
+					_pinMame.SetSolenoidMask(2, 2);
+				}
 				ApplyDmdModePreference();
 				ResetTimeFence();
 
@@ -2784,7 +2798,8 @@ namespace VisualPinball.Engine.PinMAME
 			path = null;
 			#if UNITY_STANDALONE_WIN || UNITY_EDITOR_WIN
 			try {
-				foreach (var moduleName in new[] { "pinmame.dll", "pinmame64.dll" }) {
+				var loaded = PinMame.PinMame.NativeLibraryPath;
+				foreach (var moduleName in loaded != null ? new[] { loaded } : new[] { "pinmame.dll", "pinmame64.dll" }) {
 					var module = GetModuleHandleW(moduleName);
 					if (module == IntPtr.Zero) {
 						continue;
